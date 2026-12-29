@@ -1,27 +1,29 @@
-> **Historical design document (December 2025, Indonesian body).** Predates the production architecture in docs/10-12; retained for provenance. Current documentation: README.md and docs/10-12.
+# 02 — CUDA 12 `sm_61` Kernel, AVX2 CPU & FFI Contract Specification
 
-# 02 — Spesifikasi Kernel CUDA 12 `sm_61`, CPU AVX2, dan Kontrak FFI
-
-Dokumen ini mendefinisikan batas eksak antara **Rust Runtime** dan **Native Compute Library (`libpascal_sm61`)** beserta aturan implementasi kernel khusus chip **GP104 Pascal `sm_61` (Quadro P4000)** dan CPU **Intel Core i5-8400T (AVX2)**.
+This document defines the exact boundary between the **Rust Runtime** and
+the **Native Compute Library (`libpascal_sm61`)**, plus implementation
+rules for kernels specific to the **GP104 Pascal `sm_61` (Quadro P4000)**
+chip and the **Intel Core i5-8400T (AVX2)** CPU.
 
 ---
 
-## 1. Profil Mikroarsitektur GP104 (`sm_61`) & Aturan Kompilasi
+## 1. GP104 (`sm_61`) microarchitecture profile & compilation rules
 
-### 1.1 Fakta Hardware Quadro P4000 yang Mengatur Desain Kernel
-| Parameter GP104 (`sm_61`) | Nilai Fisik | Aturan Kernel Wajib |
+### 1.1 Quadro P4000 hardware facts that govern kernel design
+| GP104 (`sm_61`) parameter | Physical value | Mandatory kernel rule |
 |---|---|---|
-| Streaming Multiprocessors (SM) | `14 SM` × `128 CUDA Cores` = `1.792 Cores` | Grid launch decode harus kelipatan/memenuhi `>= 28–56 blocks` agar seluruh 14 SM sibuk penuh. |
-| Register File per SM | `65.536` × 32-bit (`256 KiB` / SM) | Kernel `__dp4a` matvec idealnya memakai `<= 64 registers/thread` (occupancy `>= 50%` = 1024 threads/SM). |
-| Shared Memory per SM | `96 KiB` per SM (maks `48 KiB` per threadblock di `sm_61` standar) | Jangan alokasikan `> 48 KiB` dynamic shared memory per block! (`>48 KiB` baru didukung mulai Volta `sm_70`). |
-| Instruksi INT8 Native | `dp4a.s32.s32` (`__dp4a`) — 1/4 rate per FP32 core × 4 MAC = **4x throughput FP32 (~21,2 TOPS)** | Jalur utama semua perkalian matriks-vektor (`M = 1..16`) pada bobot terkuantisasi. |
-| Instruksi FP32 Native | `ffma` — **~5,3 TFLOPS** | Jalur utama akumulator, RoPE, RMSNorm, Softmax, DeltaNet state, dan `cublasSgemm` prefill. |
-| Instruksi FP16 / BF16 / Tensor Core | FP16 = **1:64 rate (`0,08 TFLOPS`)**; BF16 = **Tidak Ada**; Tensor Core = **Tidak Ada** | `half` / `__nv_bfloat16` **hanya** boleh dipakai sebagai format penyimpanan memori (dikonversi ke `float` di register via `__half2float` / bit-shift `bf16<<16`). Dilarang keras berhitung dalam `half2` atau memanggil `cublasHgemm`! |
-| Anotasi Parameter Kernel | `__grid_constant__` **DITOLAK** `< sm_70` | Bungkus dengan makro `#if __CUDA_ARCH__ >= 700` atau hilangkan sama sekali. |
+| Streaming Multiprocessors (SM) | `14 SM` × `128 CUDA Cores` = `1,792 Cores` | Decode grid launches must be multiples of/saturate `>= 28–56 blocks` so all 14 SMs stay fully busy. |
+| Register File per SM | `65,536` × 32-bit (`256 KiB` / SM) | `__dp4a` matvec kernels should ideally use `<= 64 registers/thread` (occupancy `>= 50%` = 1024 threads/SM). |
+| Shared Memory per SM | `96 KiB` per SM (max `48 KiB` per threadblock on standard `sm_61`) | Never allocate `> 48 KiB` dynamic shared memory per block! (`>48 KiB` is only supported from Volta `sm_70`). |
+| Native INT8 instruction | `dp4a.s32.s32` (`__dp4a`) — 1/4 rate per FP32 core × 4 MAC = **4x FP32 throughput (~21.2 TOPS)** | Main path for all matrix-vector multiplies (`M = 1..16`) on quantized weights. |
+| Native FP32 instruction | `ffma` — **~5.3 TFLOPS** | Main path for accumulators, RoPE, RMSNorm, Softmax, DeltaNet state, and `cublasSgemm` prefill. |
+| FP16 / BF16 / Tensor Core instructions | FP16 = **1:64 rate (`0.08 TFLOPS`)**; BF16 = **None**; Tensor Core = **None** | `half` / `__nv_bfloat16` may **only** be used as a memory storage format (converted to `float` in registers via `__half2float` / `bf16<<16` bit-shift). Computing in `half2` or calling `cublasHgemm` is strictly forbidden! |
+| Kernel parameter annotation | `__grid_constant__` **REJECTED** `< sm_70` | Wrap with `#if __CUDA_ARCH__ >= 700` or drop entirely. |
 
-### 1.2 Flag Kompilasi Wajib (`kernels/CMakeLists.txt`)
-- **Compiler CUDA:** `/bin/nvcc` (CUDA 12.4 native CT 102) atau CUDA 12.9 (`nvidia/cuda:12.9.1-devel-ubuntu24.04`).
-- **NVCC Flags:**
+### 1.2 Mandatory compilation flags (`kernels/CMakeLists.txt`)
+- **CUDA compiler:** `/bin/nvcc` (native CUDA 12.4) or CUDA 12.9
+  (`nvidia/cuda:12.9.1-devel-ubuntu24.04`).
+- **NVCC flags:**
   ```cmake
   set(CMAKE_CUDA_ARCHITECTURES 61)
   set(CMAKE_CUDA_STANDARD 17)
@@ -36,17 +38,20 @@ Dokumen ini mendefinisikan batas eksak antara **Rust Runtime** dan **Native Comp
     >
   )
   ```
-  *(Catatan: periksa `--use_fast_math` pada kernel Softmax/DeltaNet; untuk numerik sensitif seperti `deltanet_ssm.cu` dan `rms_norm`, gunakan intrinsik presisi eksplisit `__fdividef` atau matikan `--use_fast_math` per-file agar tidak terjadi drift NaN pada konteks 32K).*
-- **CXX Host Flags (i5-8400T Coffee Lake):**
+  *(Note: check `--use_fast_math` on Softmax/DeltaNet kernels; for
+  numerically sensitive code such as `deltanet_ssm.cu` and `rms_norm`, use
+  explicit-precision intrinsics like `__fdividef` or disable
+  `--use_fast_math` per file so no NaN drift occurs at 32K context).*
+- **CXX host flags (i5-8400T Coffee Lake):**
   ```cmake
   add_compile_options(
     $<$<COMPILE_LANGUAGE:CXX>:
       -O3 -mavx2 -mfma -mf16c -mbmi2 -fno-math-errno -pthread
     >
   )
-  # DILARANG KERAS: -mavx512f, -mavx512bw, -mavxvnni (langsung SIGILL di i5-8400T!)
+  # STRICTLY FORBIDDEN: -mavx512f, -mavx512bw, -mavxvnni (instant SIGILL on i5-8400T!)
   ```
-- **Linker Guard terhadap Bug Dual-`libcuda.so` CT 102:**
+- **Linker guard against the dual-`libcuda.so` bug:**
   ```cmake
   set(CMAKE_BUILD_RPATH "/usr/lib/x86_64-linux-gnu")
   set(CMAKE_INSTALL_RPATH "/usr/lib/x86_64-linux-gnu")
@@ -55,9 +60,11 @@ Dokumen ini mendefinisikan batas eksak antara **Rust Runtime** dan **Native Comp
 
 ---
 
-## 2. Kontrak C-ABI (`kernels/include/pascal_sm61.h`)
+## 2. The C-ABI contract (`kernels/include/pascal_sm61.h`)
 
-Seluruh komunikasi antara Rust (`crates/pascal-kernels-ffi`) dan C/CUDA melewati satu header `extern "C"` yang bebas exception C++ dan bebas alokasi tersembunyi.
+All communication between Rust (`crates/pascal-kernels-ffi`) and C/CUDA
+passes through one `extern "C"` header free of C++ exceptions and hidden
+allocations.
 
 ```c
 #ifndef PASCAL_SM61_H
@@ -80,7 +87,7 @@ typedef enum {
     PASCAL_ERR_SHARED_MEM_LIMIT = 6,
 } PascalStatus;
 
-/* Selaras dengan GGML type ID + ekstensi GSQ/Ternary di koleksi /root/models */
+/* Aligned with GGML type IDs + GSQ/Ternary extensions in the model collection */
 typedef enum {
     PASCAL_DTYPE_F32     = 0,
     PASCAL_DTYPE_F16     = 1,
@@ -108,74 +115,74 @@ typedef struct PascalContext PascalContext;
 
 typedef struct {
     int device_id;                  /* 0 (Quadro P4000) */
-    int cpu_worker_threads;         /* Default: 4 pada 4-core CT, 5 pada 6-core CT */
-    size_t scratch_dequant_bytes;   /* Mis. 128 MiB buffer FP32 di VRAM untuk cublasSgemm */
-    void* scratch_dequant_d;        /* Dialokasikan oleh Rust Slab Broker! */
+    int cpu_worker_threads;         /* Default: 4 on a 4-core container, 5 on 6-core */
+    size_t scratch_dequant_bytes;   /* E.g. 128 MiB FP32 buffer in VRAM for cublasSgemm */
+    void* scratch_dequant_d;        /* Allocated by the Rust Slab Broker! */
 } PascalInitConfig;
 
-/* 1. Lifecycle & Sinkronisasi Stream */
+/* 1. Lifecycle & stream synchronization */
 PascalStatus pascal_ctx_create(const PascalInitConfig* cfg, PascalContext** out_ctx);
 void         pascal_ctx_destroy(PascalContext* ctx);
 
-/* Stream IDs: 0 = Compute Utama, 1 = Async H2D DMA, 2 = Async D2H DMA */
+/* Stream IDs: 0 = Main Compute, 1 = Async H2D DMA, 2 = Async D2H DMA */
 PascalStatus pascal_memcpy_async(PascalContext* ctx, int stream_id,
                                  void* dst, const void* src, size_t nbytes, int kind_h2d_d2h_d2d);
 PascalStatus pascal_stream_record_wait(PascalContext* ctx, int producer_stream, int consumer_stream);
 PascalStatus pascal_stream_sync(PascalContext* ctx, int stream_id);
 
-/* 2. Alamat Device untuk Halaman KV / Slot Expert (VMM Arena ATAU fallback cudaMalloc)
+/* 2. Device addresses for KV pages / expert slots (VMM Arena OR cudaMalloc fallback)
  *
- *    HASIL PROBE TERVERIFIKASI di P4000 (driver 580.178.04): VMM TERSEDIA.
- *    - cuMemGetAllocationGranularity(MINIMUM) = 2.097.152 B (2 MiB)
+ *    VERIFIED PROBE RESULTS on P4000 (driver 580.178.04): VMM AVAILABLE.
+ *    - cuMemGetAllocationGranularity(MINIMUM) = 2,097,152 B (2 MiB)
  *    - cuMemAddressReserve / cuMemCreate / cuMemMap / cuMemSetAccess -> SUCCESS
- *    - handle yang sama boleh di-map ke >= 2 VA (aliasing shared prefix)
+ *    - the same handle may be mapped at >= 2 VAs (shared-prefix aliasing)
  *
- *    Kernel TIDAK PERNAH tahu mana yang dipakai: ia hanya menerima device VA (uint64_t).
- *    Mode VMM   : va = hasil cuMemAddressReserve/cuMemMap (bisa di-remap tanpa copy)
- *    Mode fallback: va = base ptr slab cudaMalloc 128 MiB + offset
- *    Karena itu seluruh signature kernel memakai PascalDevRef, BUKAN tabel indirection. */
+ *    Kernels NEVER know which mode is used: they only receive device VAs (uint64_t).
+ *    VMM mode     : va = result of cuMemAddressReserve/cuMemMap (remappable without copy)
+ *    Fallback mode: va = 128 MiB cudaMalloc slab base ptr + offset
+ *    Therefore every kernel signature uses PascalDevRef, NOT an indirection table. */
 typedef struct {
-    uint64_t va;      /* device virtual address yang langsung dipakai kernel */
-    uint32_t bytes;   /* ukuran region (untuk validasi debug; 0 = abaikan) */
-    uint32_t flags;   /* bit0=SHARED_ALIAS (prefix di-alias), bit1=PINNED_SCRATCH, sisanya 0 */
+    uint64_t va;      /* device virtual address used directly by kernels */
+    uint32_t bytes;   /* region size (for debug validation; 0 = ignore) */
+    uint32_t flags;   /* bit0=SHARED_ALIAS (prefix aliased), bit1=PINNED_SCRATCH, rest 0 */
 } PascalDevRef;
 
-/* Probe kapabilitas VMM (dipanggil saat startup oleh Rust; mengisi struct di bawah). */
+/* VMM capability probe (called at startup by Rust; fills the struct below). */
 typedef struct {
     int32_t  vmm_supported;
-    uint64_t granularity_bytes;      /* 2 MiB di P4000 */
+    uint64_t granularity_bytes;      /* 2 MiB on P4000 */
     uint64_t vram_free_bytes;
     uint64_t vram_total_bytes;
-    int32_t  sm_major, sm_minor;     /* harus 6, 1 */
-    int32_t  max_shared_mem_optin;   /* 49152 di sm_61 -> JANGAN minta >48 KiB/block */
+    int32_t  sm_major, sm_minor;     /* must be 6, 1 */
+    int32_t  max_shared_mem_optin;   /* 49152 on sm_61 -> NEVER request >48 KiB/block */
     int32_t  concurrent_kernels;
 } PascalDeviceCaps;
 
 PascalStatus pascal_query_device_caps(PascalContext* ctx, PascalDeviceCaps* out_caps);
 
-/* Alokasi fisik + pemetaan VA dikelola Rust lewat API ini (bukan cudaMalloc langsung). */
+/* Physical allocation + VA mapping managed by Rust through this API (not raw cudaMalloc). */
 PascalStatus pascal_vmm_reserve_va(PascalContext* ctx, uint64_t bytes, uint64_t* out_va);
 PascalStatus pascal_vmm_create_and_map(PascalContext* ctx, uint64_t va, uint64_t bytes,
                                        uint64_t* out_handle);
 PascalStatus pascal_vmm_map_existing(PascalContext* ctx, uint64_t va, uint64_t bytes,
-                                     uint64_t handle);   /* aliasing shared prefix */
+                                     uint64_t handle);   /* shared-prefix aliasing */
 PascalStatus pascal_vmm_unmap(PascalContext* ctx, uint64_t va, uint64_t bytes);
 PascalStatus pascal_vmm_release(PascalContext* ctx, uint64_t handle);
 
-/* 3. Linear / Projection Compute (Otomatis pilih __dp4a vs Wide-Dequant+SGEMM) */
+/* 3. Linear / projection compute (auto-selects __dp4a vs Wide-Dequant+SGEMM) */
 PascalStatus pascal_quantize_act_q8_1(PascalContext* ctx,
                                       const float* x_f32_d,
                                       void* x_q8_1_d,
                                       int32_t n_tokens,
                                       int32_t k_dim);
 
-/* Untuk M <= 16: jalankan kernel __dp4a langsung pada x_q8_1_d.
- * Untuk M > 16 : jalankan wide-dequant sm_61 ke scratch_dequant_d (double-buffered) + cublasSgemm FP32! */
+/* For M <= 16: run the __dp4a kernel directly on x_q8_1_d.
+ * For M > 16 : run sm_61 wide-dequant into scratch_dequant_d (double-buffered) + FP32 cublasSgemm! */
 PascalStatus pascal_linear_forward(PascalContext* ctx,
                                    const void* weight_d,
                                    PascalDType weight_dtype,
                                    const float* x_f32_d,
-                                   const void* x_q8_1_d, /* boleh NULL jika M > 16 */
+                                   const void* x_q8_1_d, /* may be NULL if M > 16 */
                                    float* y_f32_d,
                                    int32_t m_tokens,
                                    int32_t n_out,
@@ -183,15 +190,15 @@ PascalStatus pascal_linear_forward(PascalContext* ctx,
                                    float alpha,
                                    float beta);
 
-/* 4. Slab-Indirect Paged Attention (Decode & Chunked Prefill) */
+/* 4. Slab-indirect paged attention (decode & chunked prefill) */
 typedef struct {
-    PascalDType kv_dtype;           /* PASCAL_DTYPE_Q8_0 (default sm_61) atau PASCAL_DTYPE_Q4_0 */
-    int32_t page_tokens;            /* 32 token / page */
+    PascalDType kv_dtype;           /* PASCAL_DTYPE_Q8_0 (sm_61 default) or PASCAL_DTYPE_Q4_0 */
+    int32_t page_tokens;            /* 32 tokens / page */
     int32_t n_heads_q;
     int32_t n_heads_kv;
-    int32_t head_dim;               /* 64, 128, atau 256 */
+    int32_t head_dim;               /* 64, 128, or 256 */
     float   attn_scale;
-    float   softcap;                /* > 0.0 untuk Gemma-4, 0.0 untuk lainnya */
+    float   softcap;                /* > 0.0 for Gemma-4, 0.0 otherwise */
 } PascalAttnParams;
 
 PascalStatus pascal_kv_append_paged(PascalContext* ctx,
@@ -216,7 +223,7 @@ PascalStatus pascal_paged_attention(PascalContext* ctx,
                                     int32_t max_pages_per_seq,
                                     int32_t layer_kv_stride_bytes);
 
-/* 5. Hybrid Recurrent Kernels (Gated DeltaNet untuk Qwen3.5/3.6/4 & ShortConv untuk LFM) */
+/* 5. Hybrid recurrent kernels (Gated DeltaNet for Qwen3.5/3.6/4 & ShortConv for LFM) */
 PascalStatus pascal_gated_deltanet_step(PascalContext* ctx,
                                         const float* qkv_gate_d,
                                         const float* beta_alpha_d,
@@ -228,21 +235,21 @@ PascalStatus pascal_gated_deltanet_step(PascalContext* ctx,
                                         int32_t n_v_heads,
                                         int32_t head_dim);
 
-/* 6. MoE Hybrid Dispatch (VRAM Hit + Async DMA + Parallel AVX2 CPU Tail) */
+/* 6. MoE hybrid dispatch (VRAM hit + async DMA + parallel AVX2 CPU tail) */
 typedef struct {
     int32_t n_tokens;
     int32_t top_k;
     int32_t hidden_dim;
     int32_t ffn_dim;
     PascalDType expert_dtype;
-    /* Array penugasan yang sudah dipartisi oleh Router + Cache Lookup: */
+    /* Assignment arrays pre-partitioned by Router + Cache Lookup: */
     int32_t n_gpu_hits;
-    const PascalDevRef* gpu_expert_ptrs_d; /* Lokasi (VA) expert di VRAM VMM Arena */
+    const PascalDevRef* gpu_expert_ptrs_d; /* Expert locations (VAs) in the VRAM VMM Arena */
     const int32_t* gpu_token_idx_d;
     const float*   gpu_weights_d;
-    /* Miss yang dihitung paralel di CPU AVX2 pada Pinned RAM: */
+    /* Misses computed in parallel on CPU AVX2 in pinned RAM: */
     int32_t n_cpu_misses;
-    const void* const* cpu_expert_ptrs_h;   /* Pointer langsung ke Pinned RAM / mmap */
+    const void* const* cpu_expert_ptrs_h;   /* Direct pointers into pinned RAM / mmap */
     const int32_t* cpu_token_idx_h;
     const float*   cpu_weights_h;
 } PascalMoeBatchPlan;
@@ -256,18 +263,18 @@ PascalStatus pascal_moe_router_topk(PascalContext* ctx,
                                     int32_t n_experts,
                                     int32_t top_k,
                                     int32_t norm_topk_prob,
-                                    int32_t* out_expert_ids_pinned,    /* Ditulis ke pinned untuk dibaca Rust cache broker */
+                                    int32_t* out_expert_ids_pinned,    /* Written to pinned for the Rust cache broker */
                                     float* out_expert_weights_pinned);
 
 PascalStatus pascal_moe_execute_hybrid(PascalContext* ctx,
                                        const PascalMoeBatchPlan* plan,
                                        const float* x_f32_d,
                                        const void* x_q8_1_d,
-                                       const float* x_f32_pinned,      /* Salinan aktivasi kecil untuk worker AVX2 */
+                                       const float* x_f32_pinned,      /* Small activation copy for AVX2 workers */
                                        float* y_accum_f32_d,
-                                       float* cpu_staging_pinned);     /* Buffer hasil CPU sebelum dijumlahkan ke y_accum */
+                                       float* cpu_staging_pinned);     /* CPU result buffer before summing into y_accum */
 
-/* 7. Operasi Elementwise, RoPE, Norm, PLE N-Gram, & Sampler */
+/* 7. Elementwise ops, RoPE, Norm, PLE n-gram, & sampler */
 PascalStatus pascal_rmsnorm(PascalContext* ctx, const float* x_d, const float* w_d,
                             float* y_d, int32_t n_tokens, int32_t dim, float eps);
 PascalStatus pascal_rope_inplace(PascalContext* ctx, float* q_d, float* k_d,
@@ -277,8 +284,8 @@ PascalStatus pascal_rope_inplace(PascalContext* ctx, float* q_d, float* k_d,
                                  float freq_base, int32_t rope_neox_style);
 
 /* Embedding gather + PLE n-gram add (Qwen4).
- * `token_ids_d` dipakai untuk gather embedding dari tabel quantized;
- * `ngram_pinned_f32` berasal dari pascal_ple_ngram_gather_cpu() di Stream 1. */
+ * `token_ids_d` is used to gather embeddings from the quantized table;
+ * `ngram_pinned_f32` comes from pascal_ple_ngram_gather_cpu() on Stream 1. */
 PascalStatus pascal_embed_gather(PascalContext* ctx, const void* embed_table_d, PascalDType dtype,
                                  const int32_t* token_ids_d, float* out_f32_d,
                                  int32_t n_tokens, int32_t hidden_dim);
@@ -291,27 +298,27 @@ PascalStatus pascal_ple_ngram_gather_cpu(const void* mmap_ngram_base,
                                          int32_t row_dim,
                                          float* out_pinned_f32);
 
-/* Sampler: greedy / top-k / top-p / min-p / DRY, dijalankan penuh di GPU
- * (referensi: /root/atomic-engine/engine/src/kernels/cuda/sampler.cu) */
+/* Sampler: greedy / top-k / top-p / min-p / DRY, run fully on GPU
+ * (reference: sampler.cu in the atomic-engine kernels) */
 PascalStatus pascal_sample(PascalContext* ctx, const float* logits_d,
                            const int32_t* penalized_token_ids_d, int32_t n_penalized,
                            float temperature, int32_t top_k, float top_p, float min_p,
                            float repeat_penalty, uint64_t rng_seed, uint32_t step,
                            int32_t* out_token_id_pinned);
 
-/* Embedding lookup untuk tabel quantized aktif + LM head terakhir (§Dense & MoE). */
+/* Embedding lookup for the active quantized table + final LM head (Dense & MoE). */
 PascalStatus pascal_lm_head(PascalContext* ctx, const void* head_weight_d, PascalDType dtype,
                             const float* hidden_last_d, float* logits_out_d,
                             int32_t n_vocab, int32_t hidden_dim);
 
-/* Reorder/pindah halaman KV (dipakai Radix Prefix Tree saat memecah satu prefix halaman
- * menjadi dua node sesi). Dengan VMM ini hanya cuMemUnmap+cuMemMap (TANPA copy),
- * dijalankan lewat stream_id agar tidak memblokir compute. */
+/* Reorder/move KV pages (used by the Radix Prefix Tree when splitting one
+ * prefix page into two session nodes). With VMM this is only
+ * cuMemUnmap+cuMemMap (NO copy), run via stream_id so compute never blocks. */
 PascalStatus pascal_kv_page_reorder(PascalContext* ctx, const PascalDevRef* old_pages,
                                     const PascalDevRef* new_pages, int32_t n_pages,
                                     int32_t page_bytes, int32_t stream_id);
 
-/* Cek kesehatan perangkat: memverifikasi sm_61 dan mencetak diagnosa driver ke stderr. */
+/* Device health check: verifies sm_61 and prints driver diagnostics to stderr. */
 PascalStatus pascal_probe_device(int device_id, char* out_name, size_t out_name_cap,
                                  int32_t* out_sm_major, int32_t* out_sm_minor,
                                  int32_t* out_vmm_supported, size_t* out_vram_mib);
@@ -324,62 +331,120 @@ PascalStatus pascal_probe_device(int device_id, char* out_name, size_t out_name_
 
 ---
 
-## 3. Desain Detail Lima Kernel Kritis di `sm_61`
+## 3. Detailed design of five critical kernels on `sm_61`
 
-### 3.1 `__dp4a` Interleaved Small-Batch Matvec (`dp4a_mmvq.cu`)
-- **Kapan Dipakai:** `m_tokens` antara `1` s/d `16` (mencakup *single-user decode*, *2–4 slot multi-user decode*, dan *verifikasi token*).
-- **Mekanisme:**
-  1. Aktivasi input `x_f32_d` (`[M, K]`) dikuantisasi sekali per sub-layer ke `Q8_1` (blok 32 nilai `int8_t` = delapan `int32_t` terpak + `float scale` + `float sum`).
-  2. Ketika `M = 2..4` (multi-user decode!), satu threadblock **membaca blok bobot terkuantisasi dari GDDR5 SATU KALI ke register**, lalu menjalankan instruksi `__dp4a(w_pack, x_pack[slot], acc[slot])` secara beruntun terhadap `M` kolom aktivasi!
-  3. **Dampak Krusial bagi Multi-User:** Karena decode LLM dibatasi oleh bandwidth GDDR5 (`243 GB/s`), membaca bobot 1 kali untuk 2–4 user berarti **biaya baca bobot dense & shared expert tidak bertambah dari 1 user ke 4 user**!
-- **Tabel Interleaved `sm_61`:** Gunakan konfigurasi warp-row `kIlRows_61` (seperti diuji pada Tesla P40/P4000 di `/root/atomic-engine/docs/OLDER_GPUS.md`) yang menggandakan utilisasi beban 128-bit (`int4`) pada GDDR5.
+### 3.1 `__dp4a` interleaved small-batch matvec (`dp4a_mmvq.cu`)
+- **When used:** `m_tokens` between `1` and `16` (covering *single-user
+  decode*, *2–4 slot multi-user decode*, and *token verification*).
+- **Mechanism:**
+  1. Input activations `x_f32_d` (`[M, K]`) are quantized once per sub-layer
+     to `Q8_1` (blocks of 32 `int8_t` values = eight packed `int32_t` +
+     `float scale` + `float sum`).
+  2. At `M = 2..4` (multi-user decode!), one threadblock **reads a block of
+     quantized weights from GDDR5 ONCE into registers**, then runs
+     `__dp4a(w_pack, x_pack[slot], acc[slot])` sequentially against all
+     `M` activation columns!
+  3. **Crucial multi-user impact:** because LLM decode is GDDR5-bandwidth
+     bound (`243 GB/s`), reading weights once for 2–4 users means the
+     **dense & shared-expert weight-read cost does not grow from 1 to 4 users**!
+- **`sm_61` interleaved table:** use the `kIlRows_61` warp-row configuration
+  (as tested on Tesla P40/P4000 in atomic-engine's `OLDER_GPUS.md`) which
+  doubles 128-bit (`int4`) load utilization on GDDR5.
 
-### 3.2 Double-Buffered Wide-Dequant + `cublasSgemm` FP32 (`dequant_gemm_f32.cu`)
-- **Kapan Dipakai:** `m_tokens > 16` (saat *chunked prefill* `256` atau `512` token).
-- **Mengapa:** Pada `M = 256..512`, operasi matriks berubah menjadi *compute-bound*. `cuBLAS` tidak memiliki kernel GEMM kuantisasi GGUF dan tidak punya BF16 di `sm_61`, sementara `cublasSgemm` (FP32) di GP104 mencapai puncak ~4,8–5,1 TFLOPS.
-- **Mekanisme Tanpa Boros VRAM:**
-  - Rust menyediakan **1 region scratch `128 MiB`** (`PascalDevRef` flags=`PINNED_SCRATCH`) yang dibagi menjadi 2 paruh (`2 × 64 MiB`) sebagai `scratch_dequant_d`.
-  - Kernel *Wide-Dequant* (`1 thread = 8 nilai`, baca `uint16_t`/`uint32_t`, tulis vektor `float4` 16-byte) men-dekuantisasi matriks bobot `W` (atau potongan tile `N_chunk × K` jika matriks `> 64 MiB`) ke buffer FP32, lalu langsung dieksekusi oleh `cublasSgemm`.
-  - Terbukti memangkas waktu QKV prefill 7K token hampir **2x lipat** dibanding jalur FP16-operand cuBLAS di `sm_61`.
+### 3.2 Double-buffered Wide-Dequant + FP32 `cublasSgemm` (`dequant_gemm_f32.cu`)
+- **When used:** `m_tokens > 16` (during *chunked prefill* of `256` or
+  `512` tokens).
+- **Why:** at `M = 256..512`, matrix ops become *compute-bound*. cuBLAS has
+  no GGUF quantization GEMM kernel and no BF16 on `sm_61`, while
+  `cublasSgemm` (FP32) peaks at ~4.8–5.1 TFLOPS on GP104.
+- **Mechanism without VRAM waste:**
+  - Rust provides **1 scratch region of `128 MiB`** (`PascalDevRef`
+    flags=`PINNED_SCRATCH`) split into 2 halves (`2 × 64 MiB`) as
+    `scratch_dequant_d`.
+  - The *Wide-Dequant* kernel (`1 thread = 8 values`, reads
+    `uint16_t`/`uint32_t`, writes 16-byte `float4` vectors) dequantizes
+    the weight matrix `W` (or an `N_chunk × K` tile if the matrix is
+    `> 64 MiB`) into the FP32 buffer, then runs it directly through
+    `cublasSgemm`.
+  - Proven to nearly **halve** 7K-token QKV prefill time vs the cuBLAS
+    FP16-operand path on `sm_61`.
 
-### 3.3 Paged Flash-Decoding dengan Device VA (`paged_attn_sm61.cu`)
-- **Masalah di `sm_61`:** Tidak ada Tensor Core (`mma.sync`), sehingga kernel FlashAttention-2 berbasis `wmma`/`mma` (yang dipakai `sm_75+`) tidak bisa jalan; shared memory maksimum hanya `48 KiB` opt-in.
-- **Catatan VMM:** `sm_61` **mendukung** VMM (terverifikasi di P4000 + driver 580), jadi halaman KV boleh berada di VA kontigu hasil `cuMemAddressReserve`. Meskipun begitu, kernel tetap menerima tabel `PascalDevRef` per sesi agar tetap kompatibel dengan mode fallback slab.
-- **Solusi `sm_61`:**
-  - Setiap halaman KV berukuran **`32 token`**.
-  - Format default di `sm_61` adalah **`Q8_0`** (`32 × int8 + fp16/fp32 scale`), di mana dot-product `Q · K^T` menggunakan **`__dp4a`** terhadap vektor Query yang dikuantisasi on-the-fly di shared memory! Ini membuat attention pada konteks panjang `16K–32K` di P4000 **2–3x lebih cepat dan 2x lebih hemat VRAM** dibanding FP16 KV!
-  - Untuk sesi konteks sangat panjang (`>= 24K–32K` coding agent) saat VRAM padat, dukung mode opsional **`Q4_0` KV** menggunakan unpack SIMT nibble-ke-int8 + `__dp4a`.
-  - Untuk decode (`q_len = 1` per sesi), gunakan **Split-K Flash-Decoding**: pecah panjang konteks `kv_len` menjadi partisi paralel per `256 token` lintas SM agar seluruh 14 SM bekerja penuh walau hanya ada 1–2 user aktif, diikuti reduksi log-sum-exp ringan.
+### 3.3 Paged Flash-Decoding with device VAs (`paged_attn_sm61.cu`)
+- **The `sm_61` problem:** no Tensor Cores (`mma.sync`), so `wmma`/`mma`
+  FlashAttention-2 kernels (used on `sm_75+`) cannot run; shared memory is
+  capped at `48 KiB` opt-in.
+- **VMM note:** `sm_61` **supports** VMM (verified on P4000 + driver 580),
+  so KV pages may live at contiguous VAs from `cuMemAddressReserve`.
+  Even so, kernels keep receiving a per-session `PascalDevRef` table to
+  stay compatible with slab fallback mode.
+- **The `sm_61` solution:**
+  - Every KV page is **`32 tokens`**.
+  - The default `sm_61` format is **`Q8_0`** (`32 × int8 + fp16/fp32 scale`),
+    where the `Q · K^T` dot product uses **`__dp4a`** against the Query
+    vector quantized on-the-fly in shared memory! This makes attention on
+    `16K–32K` contexts on the P4000 **2–3× faster and 2× more VRAM-frugal**
+    than FP16 KV!
+  - For extremely long-context sessions (`>= 24K–32K` coding agents) under
+    VRAM pressure, support optional **`Q4_0` KV** using SIMT nibble→int8
+    unpack + `__dp4a`.
+  - For decode (`q_len = 1` per session), use **Split-K Flash-Decoding**:
+    split the context length `kv_len` into parallel partitions of
+    `256 tokens` across SMs so all 14 SMs stay busy even with only 1–2
+    active users, followed by a light log-sum-exp reduction.
 
-### 3.4 Overlap Tiga Jalur pada MoE (`moe_dispatch.cu` + `avx2_experts.cpp`)
-Inilah kunci mencapai **`22–44 tok/s`** pada model `30B–35B` dengan VRAM expert cache yang dibatasi hanya `~2,4–2,8 GB` (bukan `5,5 GB`):
-1. Setelah `pascal_moe_router_topk` menulis ID expert terpilih (`M × top_k`, misal `2 token × 8 expert = 16 ID`) ke memori pinned صغير (`< 256 byte`), Rust `ExpertCacheBroker` melakukan lookup tabel hash (`< 2 µs`):
-   - **Jalur Hit (~70–92% expert):** Sudah ada di slab VRAM → masuk daftar `gpu_expert_ptrs_d` di `Stream 0`.
-   - **Jalur Promosi Panas (miss berulang):** Dijadwalkan async `cudaMemcpyAsync` H2D di `Stream 1` ke slot LFU terdingin di slab VRAM, lalu dieksekusi GPU.
-   - **Jalur Cold Tail (miss langka 1-token):** **TIDAK di-upload lewat PCIe** (menghemat bandwidth PCIe!). Thread pool C++ AVX2 (`4–5` thread pinned dengan `pthread_setaffinity_np`, barrier *spin-then-futex* `< 3 µs` seperti `atomic-engine/pool.cpp`) langsung menghitung `FFN_SwiGLU(x, W_gate, W_up, W_down)` di DDR4 secara paralel sementara GPU mengerjakan *Shared Expert* + *VRAM Hits*! Vektor hasil CPU (`M × hidden_dim × 4 byte ≈ 16–32 KiB`) disalin ke GPU dan dijumlahkan ke akumulator output layer.
+### 3.4 Three-path overlap on MoE (`moe_dispatch.cu` + `avx2_experts.cpp`)
+This is the key to reaching **`22–44 tok/s`** on `30B–35B` models with an
+expert-cache VRAM budget of only `~2.4–2.8 GB` (not `5.5 GB`):
+1. After `pascal_moe_router_topk` writes the selected expert IDs
+   (`M × top_k`, e.g. `2 tokens × 8 experts = 16 IDs`) to small pinned
+   memory (`< 256 bytes`), the Rust `ExpertCacheBroker` does a hash-table
+   lookup (`< 2 µs`):
+   - **Hit path (~70–92% of experts):** already in a VRAM slab → list
+     `gpu_expert_ptrs_d` on `Stream 0`.
+   - **Hot promotion path (repeated misses):** scheduled as async
+     `cudaMemcpyAsync` H2D on `Stream 1` into the coldest LFU slab slot in
+     VRAM, then executed on GPU.
+   - **Cold tail path (rare 1-token misses):** **NOT uploaded over PCIe**
+     (saves PCIe bandwidth!). The C++ AVX2 thread pool (`4–5` pinned
+     threads with `pthread_setaffinity_np`, *spin-then-futex* barrier
+     `< 3 µs` like atomic-engine's `pool.cpp`) computes
+     `FFN_SwiGLU(x, W_gate, W_up, W_down)` directly in DDR4 in parallel
+     while the GPU works on the *Shared Expert* + *VRAM Hits*! The CPU
+     result vector (`M × hidden_dim × 4 bytes ≈ 16–32 KiB`) is copied to
+     the GPU and summed into the layer output accumulator.
 
-### 3.5 Zero-VRAM / Zero-Pin PLE N-Gram Gather untuk `Qwen4` (`ngram_gather.cpp`)
-- Shard ke-2 `Qwen4-35B-A3B` (`Qwen4-35B-A3B-ngram-Q8_0.gguf`) berukuran **`21,76 GB`**.
-- Karena indeks baris PLE n-gram ditentukan murni oleh ID token input (yang sudah diketahui CPU sebelum `layer 0` mulai!), `pascal-infer` memetakan file `21,76 GB` tersebut dengan `mmap(..., PROT_READ, MAP_PRIVATE)` + `madvise(..., MADV_RANDOM)`.
-- Sebelum meluncurkan forward pass step `t`, fungsi `pascal_ple_ngram_gather_cpu` mengambil dan men-dekuantisasi baris n-gram untuk seluruh layer hanya bagi token yang sedang diproses (`~40 layer × 4 KiB ≈ 160 KiB` per token!) ke ring buffer pinned, lalu mengirimkannya ke GPU lewat `Stream 1`.
-- **Hasil:** Shard `21,76 GB` memakai **0 MiB VRAM** dan **0 MiB Pinned RAM**, hanya meminjam page cache OS seperlunya dari NVMe!
+### 3.5 Zero-VRAM / Zero-Pin PLE N-Gram Gather for `Qwen4` (`ngram_gather.cpp`)
+- The second shard of `Qwen4-35B-A3B` (`Qwen4-35B-A3B-ngram-Q8_0.gguf`)
+  is **`21.76 GB`**.
+- Because PLE n-gram row indices are purely determined by input token IDs
+  (known to the CPU before `layer 0` starts!), `pascal-infer` maps that
+  `21.76 GB` file with `mmap(..., PROT_READ, MAP_PRIVATE)` +
+  `madvise(..., MADV_RANDOM)`.
+- Before launching the step-`t` forward pass, `pascal_ple_ngram_gather_cpu`
+  fetches and dequantizes the n-gram rows for all layers only for the
+  token being processed (`~40 layers × 4 KiB ≈ 160 KiB` per token!) into
+  a pinned ring buffer, then sends it to the GPU over `Stream 1`.
+- **Result:** the `21.76 GB` shard uses **0 MiB of VRAM** and **0 MiB of
+  pinned RAM**, borrowing only as much OS page cache from NVMe as needed!
 
 ---
 
-## 4. Peta Ekstraksi & Adaptasi Kode Referensi MIT di CT 102
+## 4. MIT reference-code extraction & adaptation map
 
-Builder diperbolehkan (dan dianjurkan) mengadaptasi logika dekuantisasi bit-exact & kernel `sm_61` dari repositori berlisensi MIT yang sudah ada di CT 102 (wajib sertakan header atribusi `LICENSE-THIRD-PARTY.md`):
+Builders may (and are encouraged to) adapt bit-exact dequantization logic
+and `sm_61` kernels from the MIT-licensed repositories already on the
+reference host (attribution header `LICENSE-THIRD-PARTY.md` mandatory):
 
-| Komponen `libpascal_sm61` | Sumber Referensi Lokal di CT 102 (MIT / Apache-2.0) | Catatan Adaptasi |
+| `libpascal_sm61` component | Local reference source (MIT / Apache-2.0) | Adaptation notes |
 |---|---|---|
-| `__dp4a` `Q2_K..Q6_K`, `Q8_0` | `/opt/ai-stack/ghost-infer/src/cuda.rs` (12.469 baris) & `/root/atomic-engine/engine/src/kernels/cuda/native_mmvq.cu` | Sudah murni `__dp4a` tanpa Tensor Core; sesuaikan signature ke `pascal_sm61.h`. |
-| Interleaved warp-row decode (`kIlRows_61`, `M=2..4`) | `/root/atomic-engine/engine/src/poly/wide_mmvq.cu` (+ `.hpp`) | **Lokasi: `poly/`, BUKAN `kernels/cuda/`.** Kunci throughput multi-slot. |
-| `__dp4a` / Lookup `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `GSQ-RCO` | `/root/atomic-engine/engine/src/kernels/cuda/iq_kernels.cu`, `/opt/ai-stack/ghost-infer/src/iq_tables.cu` (322 baris) | Pertahankan tabel LUT di `__constant__` / shared memory; uji bit-exact via `/root/atomic-engine/engine/src/kernels/iq_parity.cpp`. |
-| Ternary `TQ2_0` (`Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf`) | `/root/atomic-engine/engine/src/kernels/cuda/tq_lut_i8.cuh` + `kernels/cpu/tq_avx2.cpp` | Kernel LUT INT8 khusus Pascal; benchmark referensi `/root/atomic-engine/engine/src/kernels/tq_pascal_bench.cpp`. |
-| Wide-Dequant `sm_61` + FP32 GEMM | `/root/atomic-engine/engine/src/kernels/cuda/dequant_s2.cu` & `/root/atomic-engine/engine/src/poly/prefill_q8_gemm.cu` (+ `.hpp`) | **`prefill_q8_gemm` ada di `poly/`.** Aktifkan pola `STRATA_DEQUANT_WIDE=1` + `STRATA_DENSE_F32=1` untuk `M > 16`. |
-| Gated DeltaNet (`Qwen3.5/3.6/4`) | `/root/atomic-engine/engine/src/kernels/cuda/native_gdn.cu` & `fused_gdn.cu` (**JANGAN** `gdn_mma.cu` / `gdn_mma_*.cuh` / `qwen4_qsa_tc.cu` — semua butuh Tensor Core `sm_75+`!) | Ambil jalur SIMT FP32 non-MMA; ekspos pointer `recurrent_state_d` per slot sesi agar bisa di-hibernate Rust! |
-| Paged KV `Q8_0` / `Q4_0` & QSA (`Qwen4`) | `/root/atomic-engine/engine/src/kernels/cuda/kv_q8.cu`, `kv_q4.cu`, `native_flash_attn.cu`, `qwen4_qsa_decode_attn.cu` | Ubah pengalamatan buffer linear menjadi pembacaan `PascalDevRef` (pakai `ref.va` langsung; mode fallback sudah dihitung di Rust, sehingga kernel tidak perlu tahu bedanya). |
-| Prompt-side GDN & fused GR/QSA `Qwen4` | `/root/atomic-engine/engine/src/poly/qwen4_gdn_prompt.cu`, `qwen4_gr_fused.cu`, `qwen4_ops.cu` | Relevan pada Phase 4; pastikan tidak memanggil `qwen4_qsa_tc.cu`. |
-| AVX2 CPU Cold-Expert Tail | `/root/atomic-engine/engine/src/poly/cpu_iq_avx2_8row.cpp` (+ `.hpp`, `.inc`), `kernels/cpu/iq_avx2.cpp`, `kq_avx2.cpp`, `pool.cpp` | Buang `iq_avx512.cpp`, `kq_avx512.cpp`, `cpu_experts_sme.cpp`, dan `cpu_iq_avxvnni_8row.cpp`; kunci kompilasi AVX2 + FMA. |
-| PLE N-Gram Reader (`Qwen4` `21,76 GB`) | `/root/atomic-engine/engine/src/ngram/ple_reader.cpp` & `kernels/cuda/ple.cu` (+ `native_ple_postops.cu`) | Hubungkan ke `mmap` Tier 3 Rust. |
-| Profil Warmup Expert Cache (`Static Prior`) | `/root/atomic-engine/terminal/data/expert-profile-qwen4.txt` (juga `expert-profile-coder.bin`, `expert-profile-inkling-mini.txt`) | Format profil wajib diperiksa di awal Phase 4; bila tidak kompatibel, fallback ke ranking L2-norm bias router GGUF. |
+| `__dp4a` `Q2_K..Q6_K`, `Q8_0` | `ghost-infer/src/cuda.rs` (12,469 lines) & `atomic-engine/engine/src/kernels/cuda/native_mmvq.cu` | Already pure `__dp4a` without Tensor Cores; adjust signatures to `pascal_sm61.h`. |
+| Interleaved warp-row decode (`kIlRows_61`, `M=2..4`) | `atomic-engine/engine/src/poly/wide_mmvq.cu` (+ `.hpp`) | **Location: `poly/`, NOT `kernels/cuda/`.** The multi-slot throughput key. |
+| `__dp4a` / Lookup `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `GSQ-RCO` | `atomic-engine/engine/src/kernels/cuda/iq_kernels.cu`, `ghost-infer/src/iq_tables.cu` (322 lines) | Keep LUT tables in `__constant__` / shared memory; bit-exact test via `atomic-engine/engine/src/kernels/iq_parity.cpp`. |
+| Ternary `TQ2_0` (`Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf`) | `atomic-engine/engine/src/kernels/cuda/tq_lut_i8.cuh` + `kernels/cpu/tq_avx2.cpp` | Pascal-specific INT8 LUT kernel; reference benchmark `/root/atomic-engine/engine/src/kernels/tq_pascal_bench.cpp`. |
+| Wide-Dequant `sm_61` + FP32 GEMM | `atomic-engine/engine/src/kernels/cuda/dequant_s2.cu` & `atomic-engine/engine/src/poly/prefill_q8_gemm.cu` (+ `.hpp`) | **`prefill_q8_gemm` lives in `poly/`.** Enable the `STRATA_DEQUANT_WIDE=1` + `STRATA_DENSE_F32=1` pattern for `M > 16`. |
+| Gated DeltaNet (`Qwen3.5/3.6/4`) | `atomic-engine/engine/src/kernels/cuda/native_gdn.cu` & `fused_gdn.cu` (**NEVER** `gdn_mma.cu` / `gdn_mma_*.cuh` / `qwen4_qsa_tc.cu` — all need Tensor Cores `sm_75+`!) | Take the non-MMA FP32 SIMT path; expose the per-session-slot `recurrent_state_d` pointer so Rust can hibernate it! |
+| Paged KV `Q8_0` / `Q4_0` & QSA (`Qwen4`) | `atomic-engine/engine/src/kernels/cuda/kv_q8.cu`, `kv_q4.cu`, `native_flash_attn.cu`, `qwen4_qsa_decode_attn.cu` | Convert linear-buffer addressing to `PascalDevRef` reads (use `ref.va` directly; fallback mode is already computed in Rust, so kernels need not know the difference). |
+| Prompt-side GDN & fused GR/QSA `Qwen4` | `atomic-engine/engine/src/poly/qwen4_gdn_prompt.cu`, `qwen4_gr_fused.cu`, `qwen4_ops.cu` | Relevant at Phase 4; ensure `qwen4_qsa_tc.cu` is never called. |
+| AVX2 CPU Cold-Expert Tail | `atomic-engine/engine/src/poly/cpu_iq_avx2_8row.cpp` (+ `.hpp`, `.inc`), `kernels/cpu/iq_avx2.cpp`, `kq_avx2.cpp`, `pool.cpp` | Drop `iq_avx512.cpp`, `kq_avx512.cpp`, `cpu_experts_sme.cpp`, and `cpu_iq_avxvnni_8row.cpp`; lock compilation to AVX2 + FMA. |
+| PLE N-Gram Reader (`Qwen4` `21.76 GB`) | `atomic-engine/engine/src/ngram/ple_reader.cpp` & `kernels/cuda/ple.cu` (+ `native_ple_postops.cu`) | Wire into the Rust Tier 3 `mmap`. |
+| Expert Cache Warmup Profile (`Static Prior`) | `atomic-engine/terminal/data/expert-profile-qwen4.txt` (also `expert-profile-coder.bin`, `expert-profile-inkling-mini.txt`) | Profile format must be checked at the start of Phase 4; if incompatible, fall back to GGUF router-bias L2-norm ranking. |

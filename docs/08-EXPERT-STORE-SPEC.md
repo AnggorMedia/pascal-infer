@@ -1,217 +1,224 @@
-> **Historical design document (December 2025, Indonesian body).** Predates the production architecture in docs/10-12; retained for provenance. Current documentation: README.md and docs/10-12.
+# 08 — ExpertStore Specification (VRAM / RAM / zram / NVMe tiering)
 
-# 08 — Spesifikasi ExpertStore (tiering VRAM / RAM / zram / NVMe)
+Status: **complete** — crate `pascal-expert` (T4.2).
+Related: `docs/03-MEMORY-TIERING-AND-KV-SPEC.md` (tiers 0–3, bandwidth),
+`docs/06-IMPLEMENTATION-WORKPLAN.md` row T4.2 (hit-rate DoD).
 
-Status: **selesai** — crate `pascal-expert` (T4.2).
-Kaitan: `docs/03-MEMORY-TIERING-AND-KV-SPEC.md` (tier 0–3, bandwidth),
-`docs/06-IMPLEMENTATION-WORKPLAN.md` baris T4.2 (DoD hit-rate).
-
-Crate ini menyimpan irisan expert MoE (satu `ExpertId { layer, expert }` = satu
-irisan tensor 3D, sesuai workplan baris 155: satu `pread` per expert per layer)
-dan memindahkannya antar tier sesuai kebijakan promosi/eviction.
+This crate stores MoE expert slices (one `ExpertId { layer, expert }` = one
+3D-tensor slice, per workplan row 155: one `pread` per expert per layer)
+and moves them between tiers per the promotion/eviction policy.
 
 ---
 
-## 1. Tier dan peran
+## 1. Tiers and roles
 
-| Tier | Enum `Lokasi` | Media | Anggaran bawaan | Bandwidth acuan |
+| Tier | Enum `Lokasi` | Medium | Default budget | Reference bandwidth |
 | --- | --- | --- | --- | --- |
-| 0 | `Vram` | `VmmArena` role `ArenaRole::Expert` | `VRAM_BUDGET_BYTES` = 7.424 MiB | 200–243 GB/s |
-| 1 | `PinnedRam` | host buffer `mlock` (arena first-fit) | 14 GiB dari 24 GiB CT RAM | 35 GB/s AVX2 |
-| 2 | `Zram` | buffer terkompresi di RAM | 7.700 MiB (logis) | 3,2–4,5 GB/s |
-| 3 | `Nvme` | berkas `.pskv` mmap di `nvme-cache/` | 32 GiB kuota | 828 MB/s (O_DIRECT bs=8M) |
+| 0 | `Vram` | `VmmArena` role `ArenaRole::Expert` | `VRAM_BUDGET_BYTES` = 7,424 MiB | 200–243 GB/s |
+| 1 | `PinnedRam` | host `mlock` buffer (first-fit arena) | 14 GiB of 24 GiB container RAM | 35 GB/s AVX2 |
+| 2 | `Zram` | compressed buffer in RAM | 7,700 MiB (logical) | 3.2–4.5 GB/s |
+| 3 | `Nvme` | `.pskv` mmap files in `nvme-cache/` | 32 GiB quota | 828 MB/s (O_DIRECT bs=8M) |
 
-Aturan struktural:
+Structural rules:
 
-- **Tier 0** dialokasikan per chunk 2 MiB dari `VmmArena` (`pascal-mem`). Bila
-  `KonfigurasiStore::gpu == false` atau `VmmArena::new` gagal (`MemError::NoVmm`,
-  tanpa `/dev/nvidia*`), store jatuh ke arena host **tiruan** — `cargo test`
-  berjalan tanpa GPU. `mode_vram()` melaporkan `"tidak_ada" | "tiruan" | "nyata"`.
-- **Tier 1** memakai `Arena::host(bytes, kunci = true)`; `mlock` gagal tidak
-  fatal (`ram_terkunci()` melaporkan `false`).
-- **Tier 2** menyimpan `Vec<u8>` terkompresi per expert, bukan mmap: isinya
-  memang RAM fisik terkompresi. Lihat §5 untuk kejujuran soal codec.
-- **Tier 3 adalah backing permanen, bukan cache.** Berkas `.pskv` tidak pernah
-  dievict; semua eviction di tier 0–2 hanya membuang salinan di atasnya. Karena
-  itu expert yang sudah didaftarkan selalu dapat diambil kembali (uji
+- **Tier 0** is allocated per 2 MiB chunk from `VmmArena` (`pascal-mem`).
+  When `KonfigurasiStore::gpu == false` or `VmmArena::new` fails
+  (`MemError::NoVmm`, no `/dev/nvidia*`), the store falls back to a fake
+  host arena — `cargo test` runs without a GPU. `mode_vram()` reports
+  `"tidak_ada" | "tiruan" | "nyata"` (none | fake | real).
+- **Tier 1** uses `Arena::host(bytes, kunci = true)`; a failed `mlock` is
+  not fatal (`ram_terkunci()` reports `false`).
+- **Tier 2** stores one compressed `Vec<u8>` per expert, not mmap: its
+  content genuinely is compressed physical RAM. See §5 for codec honesty.
+- **Tier 3 is permanent backing, not a cache.** `.pskv` files are never
+  evicted; all eviction in tiers 0–2 only discards the copies above them.
+  A registered expert can therefore always be fetched back (test
   `expert_tetap_terbaca_setelah_dievict`).
 
-## 2. Format berkas `.pskv`
+## 2. `.pskv` file format
 
-Semua field little-endian. Ukuran header tepat satu halaman (`UKURAN_HEADER = 4096`).
+All fields little-endian. Header size is exactly one page
+(`UKURAN_HEADER = 4096`).
 
 ```
-offset  ukuran  isi
+offset  size    content
 0       4       magic "PSKV" (0x56_4B_53_50)
-4       4       versi (VERSI = 1)
-8       4       jumlah entri (u32)
-12      4       ukuran entri = 32
-16      8       offset tabel entri (4096)
-24      8       alignment data (2 MiB = 2_097_152)
-32      4       crc32 dari byte [0..32) header
-36      4060    cadangan (nol)
-4096    32×N    tabel entri
-2 MiB   ...     data expert, tiap expert mulai pada kelipatan 2 MiB
+4       4       version (VERSI = 1)
+8       4       entry count (u32)
+12      4       entry size = 32
+16      8       entry table offset (4096)
+24      8       data alignment (2 MiB = 2_097_152)
+32      4       crc32 of header bytes [0..32)
+36      4060    reserved (zero)
+4096    32×N    entry table
+2 MiB   ...     expert data, each expert starts at a 2 MiB multiple
 ```
 
-Entri 32 byte (`EntriPskv`):
+32-byte entry (`EntriPskv`):
 
-| offset | tipe | field | catatan |
+| offset | type | field | notes |
 | --- | --- | --- | --- |
 | 0 | u16 | `layer` | `ExpertId.layer` |
 | 2 | u16 | `expert` | `ExpertId.expert` |
-| 4 | u64 | `ukuran` | byte data expert |
-| 12 | u64 | `offset` | absolut di berkas, kelipatan 2 MiB |
-| 20 | u32 | `crc32` | CRC-32 (poly 0xEDB88320) atas data expert |
-| 24 | 8 | — | cadangan |
+| 4 | u64 | `ukuran` | expert data bytes |
+| 12 | u64 | `offset` | absolute in file, 2 MiB multiple |
+| 20 | u32 | `crc32` | CRC-32 (poly 0xEDB88320) over expert data |
+| 24 | 8 | — | reserved |
 
-Alignment data 2 MiB dipilih agar (a) setiap expert menempati granula penuh
-`VmmArena`, sehingga `pread`/`copy_h2d` per expert tidak memotong granula, dan
-(b) `mmap` MAP_SHARED dapat dipakai tanpa *read-modify-write* halaman.
-Konsekuensi: **ukuran expert harus kelipatan 2 MiB** atau ruang `.pskv`
-membengkak (setiap expert tetap memakan ≥ 1 granula). Header ditulis via
-`HeaderPskv::tulis`, entri via `EntriPskv::ke_bytes`.
+The 2 MiB data alignment is chosen so that (a) every expert occupies a
+full `VmmArena` granule, hence per-expert `pread`/`copy_h2d` never cuts a
+granule, and (b) MAP_SHARED `mmap` can be used without page
+*read-modify-write*. Consequence: **expert size must be a 2 MiB multiple**
+or `.pskv` space bloats (every expert still consumes ≥ 1 granule). The
+header is written via `HeaderPskv::tulis`, entries via
+`EntriPskv::ke_bytes`.
 
-CRC32 di header memvalidasi tabel; CRC32 per entri memvalidasi isi expert
-(diperiksa saat pembacaan penuh, bukan saat promosi).
+The header CRC32 validates the table; per-entry CRC32 validates expert
+content (checked on full reads, not on promotion).
 
-## 3. Kebijakan promotor
+## 3. Promoter policy
 
-`ambil(id)` menentukan kategori **dari tempat data ditemukan sebelum promosi**,
-lalu mempromosikan bila perlu:
+`ambil(id)` determines the category **from where the data was found
+before promotion**, then promotes if needed:
 
-| Ditemukan di | Kategori | Aksi |
+| Found in | Category | Action |
 | --- | --- | --- |
-| Tier 0 | `HitVram` | sentuh kebijakan saja |
-| Tier 1 | `HitRam` | promosi ke Tier 0 bila anggaran ada |
-| Tier 2 | `HitZram` | dekompresi → Tier 1 (+ Tier 0 bila muat) |
-| Tier 3 | `HitNvme` | baca `.pskv` → Tier 2 → Tier 1 (→ Tier 0) |
-| tidak ada | `Miss` | error `TidakTerdaftar` |
+| Tier 0 | `HitVram` | policy touch only |
+| Tier 1 | `HitRam` | promote to Tier 0 if budget allows |
+| Tier 2 | `HitZram` | decompress → Tier 1 (+ Tier 0 if it fits) |
+| Tier 3 | `HitNvme` | read `.pskv` → Tier 2 → Tier 1 (→ Tier 0) |
+| absent | `Miss` | `TidakTerdaftar` error |
 
-Promosi bersifat **naik satu tangga per akses**, tidak langsung ke puncak:
-akses kedua atas expert yang sama menjadi `HitRam`. Ini menjaga agar expert
-yang hanya terpakai sekali tidak mengotori Tier 0.
+Promotion climbs **one rung per access**, never straight to the top:
+a second access to the same expert becomes `HitRam`. This stops
+one-use experts from polluting Tier 0.
 
-Tier 1 dan 2 hanya menampung salinan bila muat; bila tidak muat, expert tetap
-dilayani dari tier di bawahnya (tanpa eviction) agar akses yang sedang berjalan
-tidak pernah gagal.
+Tiers 1 and 2 hold copies only when they fit; when they don't, the
+expert keeps being served from the tier below (no eviction) so an
+in-flight access can never fail.
 
-## 4. Kebijakan evictor — LRU + LFU-aging
+## 4. Evictor policy — LRU + LFU-aging
 
-LRU murni membuang working set yang dipakai bergiliran; LFU murni mengunci
-expert yang pernah populer sehingga expert baru tidak pernah mendapat tempat
-(cache pollution klasik pada MoE). Karena itu skor mengalikan frekuensi dengan
-peluruhan waktu:
+Pure LRU discards the round-robin working set; pure LFU locks formerly
+popular experts so new experts never get a slot (classic MoE cache
+pollution). The score therefore multiplies frequency by time decay:
 
 ```
 skor = frekuensi * 2^(-umur_detik / detik_half)      // kebijakan.rs
 ```
 
-- `frekuensi` adalah frekuensi **terluruh**, bukan hitungan mentah: setiap
-  `sentuh` menghitung ulang `frekuensi = frekuensi * peluruh + 1`, sehingga
-  riwayat lama ikut memudar tanpa perlu sapuan periodik.
-- `umur_detik` = jarak dari akses terakhir ke jam virtual store.
-- `detik_half` bawaan 60 detik (`DETIK_HALF_BAWAAN`); dapat diubah lewat
-  `KonfigurasiStore.detik_half`.
-- Korban = skor terkecil. Tie-break memakai `jitter(seed, id)` (splitmix64)
-  supaya pemilihan deterministik per `seed` dan tidak bias ke urutan hash.
-- `evict` dinaikkan setiap kali satu expert diturunkan/dibuang dari sebuah tier.
+- `frekuensi` is **decayed** frequency, not a raw count: every `sentuh`
+  recomputes `frekuensi = frekuensi * peluruh + 1`, so old history fades
+  without periodic sweeps.
+- `umur_detik` = distance from last access to the store's virtual clock.
+- Default `detik_half` is 60 seconds (`DETIK_HALF_BAWAAN`); overridable
+  via `KonfigurasiStore.detik_half`.
+- Victim = lowest score. Tie-breaks use `jitter(seed, id)` (splitmix64)
+  so selection is deterministic per `seed` and unbiased by hash order.
+- `evict` increments whenever one expert is demoted/dropped from a tier.
 
-Efek yang diuji: skor luruh tepat setengah per half-life
-(`skor_meluruh_setengah_per_half_life`), dan entri yang 100× diakses lalu
-menganggur 10 half-life **kalah** dari entri yang baru diakses 2×
+Tested effect: score halves exactly per half-life
+(`skor_meluruh_setengah_per_half_life`), and an entry accessed 100× then
+idle for 10 half-lives **loses** to an entry accessed 2× recently
 (`lfu_murni_terkunci_aging_membebaskan`).
 
-Jam store adalah jam maya (`LANGKAH_MS = 10` per akses, ≈100 akses/detik),
-bukan jam dinding, supaya simulasi dan uji dapat diulang persis. Pada pemakaian
-nyata jam maya diganti `Instant` oleh pemanggil kebijakan.
+The store clock is a virtual clock (`LANGKAH_MS = 10` per access,
+≈100 accesses/second), not wall time, so simulations and tests repeat
+exactly. In real use the caller replaces the virtual clock with
+`Instant` without changing the score formula.
 
-## 5. Tier 2: codec kompresi (jujur)
+## 5. Tier 2: compression codec (honest)
 
-Kontrak yang dijanjikan ke spec tiering adalah **codec LZ77 internal** — tanpa
-proses eksternal, tanpa dependensi baru, dan tanpa `zstd` CLI (`which zstd` tidak
-ada di CT 102).
+The contract promised to the tiering spec is an **internal LZ77 codec** —
+no external process, no new dependency, and no `zstd` CLI (`which zstd`
+does not exist on the reference host).
 
-Implementasinya: `libzstd.so.1` (1.5.7, ada di `/lib/x86_64-linux-gnu`) dimuat
-lewat `dlopen` saat pertama dipakai, level 3, dengan `ZSTD_compressBound` /
-`ZSTD_compress` / `ZSTD_decompress` / `ZSTD_isError`. zstd sendiri adalah codec
-LZ77 + entropy coding, jadi klaim "LZ77 internal" tetap benar secara keluarga
-algoritma; tetapi **bukan implementasi LZ77 tulisan sendiri**. Bila
-`libzstd.so.1` tidak dapat dimuat, `zstd_tersedia()` = `false` dan store memakai
-mode **mentah 1:1** (penanda byte pertama `TANDA_MENTAH = 0` vs
-`TANDA_ZSTD = 1`), sehingga tetap benar walau tanpa kompresi sama sekali.
+Implementation: `libzstd.so.1` (1.5.7, present in
+`/lib/x86_64-linux-gnu`) is loaded via `dlopen` on first use, level 3,
+with `ZSTD_compressBound` / `ZSTD_compress` / `ZSTD_decompress` /
+`ZSTD_isError`. zstd itself is an LZ77 + entropy-coding codec, so the
+"internal LZ77" claim remains true at the algorithm-family level; but it
+is **not a hand-written LZ77 implementation**. When `libzstd.so.1` cannot
+be loaded, `zstd_tersedia()` = `false` and the store uses **raw 1:1**
+mode (first-byte marker `TANDA_MENTAH = 0` vs `TANDA_ZSTD = 1`), so it
+stays correct even with no compression at all.
 
-Karena itu **angka kapasitas zram di tabel §1 adalah batas bawah**: 7.700 MiB
-logis hanya tercapai pada rasio kompresi ≥ 1,5×, dan rasio itu bergantung data.
+Therefore **the zram capacity figures in §1 are lower bounds**: the
+logical 7,700 MiB is only reached at a compression ratio ≥ 1.5×, and that
+ratio is data-dependent.
 
-Yang sudah terukur (`cargo test -p pascal-expert --test kompresi`): potongan
-256 KiB pertama `ggml-vocab-qwen2.gguf` (5.928.681 byte, berisi header, metadata,
-dan tabel kosakata) termampat **2,95×** — uji menuntut > 1,2×. Potongan itu
-didominasi metadata dan tokenizer, **bukan** blok bobot Q4_K. Untuk bobot Q4_K
-rasio diperkirakan jauh lebih rendah (mendekati 1×, karena 4-bit sudah
-terkuantisasi) dan **belum diverifikasi**. Jangan memakai 2,95× sebagai klaim
-kapasitas Tier 2 untuk bobot expert; ukur ulang dengan irisan expert `.gguf`
-nyata sebelum mengubah anggaran.
+Already measured (`cargo test -p pascal-expert --test kompresi`): the
+first 256 KiB chunk of `ggml-vocab-qwen2.gguf` (5,928,681 bytes,
+containing header, metadata, and the vocabulary table) compresses
+**2.95×** — the test demands > 1.2×. That chunk is dominated by metadata
+and tokenizer, **not** Q4_K weight blocks. For Q4_K weights the ratio is
+expected to be far lower (near 1×, since 4-bit is already quantized) and
+is **not yet verified**. Do not use 2.95× as a Tier 2 capacity claim for
+expert weights; re-measure with a real `.gguf` expert slice before
+changing budgets.
 
-## 6. Peta tier → latensi target
+## 6. Tier → target latency map
 
-`DevRef` mengembalikan `ptr`/`handle`; pemindahan byte dilakukan pemanggil
-(`copy_h2d` untuk Tier 0). Karena itu latensi yang dilaporkan adalah **waktu
-kerja terukur + lantai transfer** dari bandwidth terdokumentasi:
+`DevRef` returns `ptr`/`handle`; byte movement is the caller's job
+(`copy_h2d` for Tier 0). Reported latency is therefore **measured work
+time + transfer floor** from documented bandwidth:
 
-| Tier | Komponen | Target |
+| Tier | Components | Target |
 | --- | --- | --- |
-| `HitVram` | metadata saja (data sudah di VRAM) | < 5 µs |
-| `HitRam` | metadata + promosi host→host | < 20 µs |
-| `HitZram` | dekompresi 2 MiB + promosi | < 2.000 µs |
-| `HitNvme` | baca `.pskv` 2 MiB @828 MB/s + dekompresi | < 8.000 µs |
-| `Miss` | lantai `BW_NVME_BPS / 2` | — |
+| `HitVram` | metadata only (data already in VRAM) | < 5 µs |
+| `HitRam` | metadata + host→host promotion | < 20 µs |
+| `HitZram` | 2 MiB decompression + promotion | < 2,000 µs |
+| `HitNvme` | read 2 MiB `.pskv` @828 MB/s + decompression | < 8,000 µs |
+| `Miss` | floor `BW_NVME_BPS / 2` | — |
 
-`latency_us_p50` / `p95` pada `Statistik` adalah gabungan semua akses;
-`latensi_per_tier()` mengembalikan `[LatensiTier; 5]` per kategori.
+`latency_us_p50` / `p95` on `Statistik` combine all accesses;
+`latensi_per_tier()` returns `[LatensiTier; 5]` per category.
 
-## 7. Cara mengukur
+## 7. How to measure
 
 ```bash
-# Tabel hit-rate + latensi dua pola (mengisi DoD)
+# Hit-rate + latency table for two patterns (fills the DoD)
 cargo run -p pascal-expert --release --bin uji_tiering
 
-# Uji tanpa GPU (wajib hijau di CI)
+# Tests without GPU (must be green in CI)
 cargo test -p pascal-expert
 
-# Jalur GPU nyata, opt-in
+# Real GPU path, opt-in
 PASCAL_EXPERT_GPU=1 cargo test -p pascal-expert -- --ignored
 ```
 
-`uji_tiering` menjalankan 10.000 akses per pola dengan seed tetap
-(`0x5EED_2026`), Tier 0 dimatikan, Tier 1 = 8 MiB, Tier 2 = 16 MiB:
+`uji_tiering` runs 10,000 accesses per pattern with a fixed seed
+(`0x5EED_2026`), Tier 0 off, Tier 1 = 8 MiB, Tier 2 = 16 MiB:
 
-- **chat** — 64 expert, Zipf s = 1,1 (working set kecil, ekor panjang jarang);
-- **coding agent** — 256 expert, Zipf s = 0,25 (working set besar, skew rendah).
+- **chat** — 64 experts, Zipf s = 1.1 (small working set, rare long tail);
+- **coding agent** — 256 experts, Zipf s = 0.25 (large working set, low skew).
 
-10 % akses pertama adalah fase pemanasan yang hanya menyentuh kuartal teratas
-distribusi. Definisi DoD:
+The first 10% of accesses are a warmup phase touching only the top
+quartile of the distribution. DoD definitions:
 
 ```
 hit_rate    = (hit_vram + hit_ram + hit_zram) / total
 expert_miss = (hit_nvme + miss) / total        # target: <15 % chat, <30 % coding
 ```
 
-Hasil terukur ada di `crates/pascal-expert/bench/RESULTS-expert.md`.
-`log_hit_rate()` mencetak ringkasan satu baris lewat `log::info!` agar dapat
-disalurkan ke log layanan tanpa parser tambahan; `to_json()` memberi bentuk
-mesin-terbaca yang sama.
+Measured results are in `crates/pascal-expert/bench/RESULTS-expert.md`.
+`log_hit_rate()` prints a one-line summary via `log::info!` for feeding a
+service log without an extra parser; `to_json()` gives the same shape in
+machine-readable form.
 
-## 8. Batas yang diketahui
+## 8. Known limits
 
-1. Tier 0 nyata belum lolos di CT 102: `cargo test -p pascal-mem --test vmm_arena`
-   gagal 2 dari 5 (commit/unmap). Karena itu semua uji `pascal-expert` memakai
-   `gpu = false`; jalur VMM hanya diuji lewat test `#[ignore]`.
-2. `ambil` tidak menyalin byte; biaya transfer nyata baru muncul di pemanggil.
-   Latensi `HitRam` = 0 µs pada simulasi karena tidak ada byte yang dipindah.
-3. Rasio kompresi Tier 2 terukur 2,95× pada potongan metadata/tokenizer `.gguf`
-   nyata, tetapi **belum** diverifikasi pada blok bobot Q4_K (§5).
-4. `kapasitas` (jumlah entri maksimum) bersifat tetap saat `new`; tidak ada
-   resize dinamis.
-5. Jam maya (`LANGKAH_MS`) membuat urutan eviction deterministik; integrasi
-   produksi perlu menggantinya dengan `Instant` tanpa mengubah rumus skor.
+1. Real Tier 0 has not passed on the reference host:
+   `cargo test -p pascal-mem --test vmm_arena` fails 2 of 5
+   (commit/unmap). All `pascal-expert` tests therefore use `gpu = false`;
+   the VMM path is only tested via `#[ignore]` tests.
+2. `ambil` does not copy bytes; real transfer cost appears at the caller.
+   `HitRam` latency = 0 µs in simulation because no bytes move.
+3. Tier 2 compression ratio measured 2.95× on a real `.gguf`
+   metadata/tokenizer chunk, but **not yet** verified on Q4_K weight
+   blocks (§5).
+4. `kapasitas` (max entry count) is fixed at `new` time; there is no
+   dynamic resize.
+5. The virtual clock (`LANGKAH_MS`) makes eviction order deterministic;
+   production integration must replace it with `Instant` without
+   changing the score formula.
