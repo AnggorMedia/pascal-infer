@@ -1,0 +1,26 @@
+[
+  {
+    "id": "qwen36",
+    "path": "/root/models/Qwen3.6-35B-A3B-MTP-GGUF.gguf",
+    "ctx": 8192,
+    "slots": 4
+  },
+  {
+    "id": "coder",
+    "path": "/root/models/Qwen3-Coder-30B-A3B-Instruct-UD-Q3_K_XL.gguf",
+    "ctx": 16384,
+    "slots": 4
+  },
+  {
+    "id": "qwen4",
+    "path": "/root/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+    "ctx": 16384,
+    "slots": 4
+  },
+  {
+    "id": "qwen25-1.5b",
+    "path": "/root/models/Qwen2.5-Coder-1.5B-Instruct-GGUF.gguf",
+    "ctx": 16384,
+    "slots": 1
+  }
+]

@@ -1,0 +1,9 @@
+{
+  "tanggal": "2026-12-21T14:10:24+00:00",
+  "commit": "65b7f6a",
+  "jalur": "cpu-f32",
+  "catatan": "baseline CPU f32; target >=20 t/s hanya di jalur GPU+MoE",
+  "hasil": [
+    {"model": "1.5b", "tokens": 8, "ulang": 3, "prefill_tps": 3.550000, "prefill_min": 3.29, "prefill_max": 3.57, "decode_tps": 0.170000, "decode_min": 0.158, "decode_max": 0.170, "kv_mib": 3.5, "kv_pages_terpakai": 2, "kv_pages_total": 8, "deterministik": true},    {"model": "7b", "tokens": 8, "ulang": 3, "prefill_tps": 0.730000, "prefill_min": 0.73, "prefill_max": 0.78, "decode_tps": 0.039000, "decode_min": 0.038, "decode_max": 0.039, "kv_mib": 7.0, "kv_pages_terpakai": 2, "kv_pages_total": 8, "deterministik": true}
+  ]
+}

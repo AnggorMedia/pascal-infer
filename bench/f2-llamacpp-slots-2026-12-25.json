@@ -1,0 +1,346 @@
+{
+ "config": "F2 llama.cpp slot profiles on llama-swap (see RESULTS 54)",
+ "prompt": "Write a detailed explanation of photosynthesis in about 180 words.",
+ "max_tokens": 200,
+ "temperature": 0.0,
+ "note": "Ornith-1.5 direct via llama-swap :8080 (not in LiteLLM catalog); cell warmup-fail is the LiteLLM 400 attempt documenting that gap.",
+ "cells": [
+  {
+   "model": "Qwen3.5-4B",
+   "users": 1,
+   "makespan_s": 5.25,
+   "http_ok": 1,
+   "total": 1,
+   "completion_tokens": [
+    200
+   ],
+   "walls_s": [
+    5.25
+   ],
+   "finish_reasons": [
+    "length"
+   ],
+   "errors": [],
+   "agg_tokens_per_s": 38.11,
+   "per_user_tokens_per_s": [
+    38.1
+   ],
+   "vram_peak_mib": 3257
+  },
+  {
+   "model": "Qwen3.5-4B",
+   "users": 2,
+   "makespan_s": 5.9,
+   "http_ok": 2,
+   "total": 2,
+   "completion_tokens": [
+    200,
+    200
+   ],
+   "walls_s": [
+    5.9,
+    5.84
+   ],
+   "finish_reasons": [
+    "length",
+    "length"
+   ],
+   "errors": [],
+   "agg_tokens_per_s": 67.85,
+   "per_user_tokens_per_s": [
+    33.9,
+    34.25
+   ],
+   "vram_peak_mib": 3257
+  },
+  {
+   "model": "Qwen3.5-4B",
+   "users": 4,
+   "makespan_s": 8.9,
+   "http_ok": 4,
+   "total": 4,
+   "completion_tokens": [
+    200,
+    200,
+    200,
+    200
+   ],
+   "walls_s": [
+    8.86,
+    8.85,
+    8.89,
+    8.89
+   ],
+   "finish_reasons": [
+    "length",
+    "length",
+    "length",
+    "length"
+   ],
+   "errors": [],
+   "agg_tokens_per_s": 89.93,
+   "per_user_tokens_per_s": [
+    22.57,
+    22.6,
+    22.5,
+    22.5
+   ],
+   "vram_peak_mib": 3259
+  },
+  {
+   "model": "DeepSeek-V4-Pro-Qwen3.5",
+   "users": 1,
+   "makespan_s": 7.85,
+   "http_ok": 1,
+   "total": 1,
+   "completion_tokens": [
+    200
+   ],
+   "walls_s": [
+    7.85
+   ],
+   "finish_reasons": [
+    "length"
+   ],
+   "errors": [],
+   "agg_tokens_per_s": 25.47,
+   "per_user_tokens_per_s": [
+    25.48
+   ],
+   "vram_peak_mib": 5369
+  },
+  {
+   "model": "DeepSeek-V4-Pro-Qwen3.5",
+   "users": 2,
+   "makespan_s": 8.86,
+   "http_ok": 2,
+   "total": 2,
+   "completion_tokens": [
+    200,
+    200
+   ],
+   "walls_s": [
+    8.86,
+    8.78
+   ],
+   "finish_reasons": [
+    "length",
+    "length"
+   ],
+   "errors": [],
+   "agg_tokens_per_s": 45.14,
+   "per_user_tokens_per_s": [
+    22.57,
+    22.78
+   ],
+   "vram_peak_mib": 5369
+  },
+  {
+   "model": "DeepSeek-V4-Pro-Qwen3.5",
+   "users": 4,
+   "makespan_s": 17.5,
+   "http_ok": 4,
+   "total": 4,
+   "completion_tokens": [
+    200,
+    200,
+    200,
+    200
+   ],
+   "walls_s": [
+    8.79,
+    8.8,
+    17.5,
+    17.5
+   ],
+   "finish_reasons": [
+    "length",
+    "length",
+    "length",
+    "length"
+   ],
+   "errors": [],
+   "agg_tokens_per_s": 45.72,
+   "per_user_tokens_per_s": [
+    22.75,
+    22.73,
+    11.43,
+    11.43
+   ],
+   "vram_peak_mib": 5369
+  },
+  {
+   "model": "Ornith-1.5",
+   "warmup_failed": {
+    "ok": false,
+    "http": 400,
+    "wall_s": 0.06,
+    "error": "HTTP Error 400: Bad Request"
+   }
+  },
+  {
+   "model": "Ornith-1.5",
+   "users": 1,
+   "makespan_s": 7.86,
+   "http_ok": 1,
+   "total": 1,
+   "completion_tokens": [
+    200
+   ],
+   "walls_s": [
+    7.86
+   ],
+   "finish_reasons": [
+    "length"
+   ],
+   "errors": [],
+   "agg_tokens_per_s": 25.46,
+   "per_user_tokens_per_s": [
+    25.45
+   ],
+   "vram_peak_mib": 5369
+  },
+  {
+   "model": "Ornith-1.5",
+   "users": 2,
+   "makespan_s": 8.87,
+   "http_ok": 2,
+   "total": 2,
+   "completion_tokens": [
+    200,
+    200
+   ],
+   "walls_s": [
+    8.87,
+    8.79
+   ],
+   "finish_reasons": [
+    "length",
+    "length"
+   ],
+   "errors": [],
+   "agg_tokens_per_s": 45.1,
+   "per_user_tokens_per_s": [
+    22.55,
+    22.75
+   ],
+   "vram_peak_mib": 5369
+  },
+  {
+   "model": "Ornith-1.5",
+   "users": 4,
+   "makespan_s": 17.49,
+   "http_ok": 4,
+   "total": 4,
+   "completion_tokens": [
+    200,
+    200,
+    200,
+    200
+   ],
+   "walls_s": [
+    8.75,
+    8.75,
+    17.49,
+    17.49
+   ],
+   "finish_reasons": [
+    "length",
+    "length",
+    "length",
+    "length"
+   ],
+   "errors": [],
+   "agg_tokens_per_s": 45.75,
+   "per_user_tokens_per_s": [
+    22.86,
+    22.86,
+    11.44,
+    11.44
+   ],
+   "vram_peak_mib": 5369
+  },
+  {
+   "model": "Qwen3-Coder-30B",
+   "users": 1,
+   "makespan_s": 10.53,
+   "http_ok": 1,
+   "total": 1,
+   "completion_tokens": [
+    200
+   ],
+   "walls_s": [
+    10.53
+   ],
+   "finish_reasons": [
+    "length"
+   ],
+   "errors": [],
+   "agg_tokens_per_s": 19.0,
+   "per_user_tokens_per_s": [
+    18.99
+   ],
+   "vram_peak_mib": 5681
+  },
+  {
+   "model": "Qwen3-Coder-30B",
+   "users": 2,
+   "makespan_s": 11.46,
+   "http_ok": 2,
+   "total": 2,
+   "completion_tokens": [
+    200,
+    200
+   ],
+   "walls_s": [
+    11.45,
+    11.45
+   ],
+   "finish_reasons": [
+    "length",
+    "length"
+   ],
+   "errors": [],
+   "agg_tokens_per_s": 34.91,
+   "per_user_tokens_per_s": [
+    17.47,
+    17.47
+   ],
+   "vram_peak_mib": 5681
+  },
+  {
+   "model": "Qwen3-Coder-30B",
+   "users": 4,
+   "makespan_s": 20.06,
+   "http_ok": 4,
+   "total": 4,
+   "completion_tokens": [
+    200,
+    200,
+    200,
+    200
+   ],
+   "walls_s": [
+    10.07,
+    20.06,
+    10.07,
+    20.06
+   ],
+   "finish_reasons": [
+    "length",
+    "length",
+    "length",
+    "length"
+   ],
+   "errors": [],
+   "agg_tokens_per_s": 39.88,
+   "per_user_tokens_per_s": [
+    19.86,
+    9.97,
+    19.86,
+    9.97
+   ],
+   "vram_peak_mib": 5681
+  }
+ ]
+}

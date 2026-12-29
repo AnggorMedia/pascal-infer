@@ -1,0 +1,25 @@
+[Unit]
+Description=pascal-inferd — OpenAI-compatible inference server (Quadro P4000 sm_61)
+After=network-online.target
+Wants=network-online.target
+# PERINGATAN: server memuat model default ke VRAM (pagar 7408 MiB) saat start.
+# Jangan enable unit ini selama llama-swap/LiteLLM masih jalur produksi,
+# kecuali memang berniat mengambil alih GPU (lihat ops/README-DEPLOY.md).
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/ai-stack/pascal-infer
+EnvironmentFile=/opt/ai-stack/pascal-infer/ops/pascal-inferd.env
+Environment=LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/opt/ai-stack/pascal-infer/kernels/build
+ExecStart=/opt/ai-stack/pascal-infer/target/release/pascal-inferd --registry /opt/ai-stack/pascal-infer/ops/models.json --bind 172.19.0.1:18100
+Restart=always
+RestartSec=3
+TimeoutStartSec=300
+LimitMEMLOCK=infinity
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pascal-inferd
+
+[Install]
+WantedBy=multi-user.target

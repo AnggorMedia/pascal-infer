@@ -1,0 +1,13 @@
+[package]
+name = "pascal-kernels-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+pascal-quant = { path = "../pascal-quant" }
+pascal-gguf = { path = "../pascal-gguf" }

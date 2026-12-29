@@ -1,0 +1,13 @@
+/target
+/kernels/build
+*.pskv
+bench/out/
+ops/pascal-inferd.env
+ops/models.json
+pascal-sessions/
+ops/precutover-backup/
+ops/prod-backup-*/
+ops/f5b-backup-*/
+ops/*.bak-*
+scripts/__pycache__/
+crates/pascal-moe/native/*.so

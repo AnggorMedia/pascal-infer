@@ -1,0 +1,19 @@
+[package]
+name = "pascal-plan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Layout planner: tensor GGUF -> ArenaRole + anggaran chunk 2 MiB (T2.4)"
+
+[lib]
+name = "pascal_plan"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pascal-plan"
+path = "src/bin/pascal-plan.rs"
+
+[dependencies]
+pascal-gguf = { path = "../pascal-gguf" }
+pascal-mem = { path = "../pascal-mem" }

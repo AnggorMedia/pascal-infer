@@ -1,0 +1,6 @@
+# rpath global untuk semua binary/test: direktori kernel + driver 580 (AGENTS Jebakan #1/#3).
+[target.x86_64-unknown-linux-gnu]
+rustflags = [
+  "-C", "link-arg=-Wl,-rpath,/opt/ai-stack/pascal-infer/kernels/build",
+  "-C", "link-arg=-Wl,-rpath,/usr/lib/x86_64-linux-gnu",
+]

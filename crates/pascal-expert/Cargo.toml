@@ -1,0 +1,15 @@
+[package]
+name = "pascal-expert"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pascal-mem = { path = "../pascal-mem" }
+pascal-gguf = { path = "../pascal-gguf" }
+pascal-quant = { path = "../pascal-quant" }
+pascal-plan = { path = "../pascal-plan" }
+pascal-kernels-ffi = { path = "../pascal-kernels-ffi" }
+libc = { workspace = true }
+log = { workspace = true }

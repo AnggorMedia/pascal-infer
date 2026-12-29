@@ -1,0 +1,10 @@
+[package]
+name = "pascal-mem"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pascal-kernels-ffi = { path = "../pascal-kernels-ffi" }
+log = { workspace = true }

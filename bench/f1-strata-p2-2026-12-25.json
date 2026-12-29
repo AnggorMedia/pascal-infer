@@ -1,0 +1,92 @@
+{
+ "config": "strata-qwen36 --parallel 2 (preset parallel=2, engine --batch 2), VRAM 7463 MiB",
+ "prompt": "Write a detailed explanation of photosynthesis in about 180 words.",
+ "max_tokens": 200,
+ "temperature": 0.0,
+ "via": "LiteLLM :4000",
+ "gate": "FAIL: agg N=4 19.5 t/s < 1.5x serial baseline 29.6 t/s",
+ "cells": [
+  {
+   "model": "Qwen3.6-35B-A3B",
+   "users": 1,
+   "makespan_s": 9.32,
+   "http_ok": 1,
+   "total": 1,
+   "completion_tokens": [
+    200
+   ],
+   "walls_s": [
+    9.32
+   ],
+   "finish_reasons": [
+    "length"
+   ],
+   "errors": [],
+   "agg_tokens_per_s": 21.45,
+   "per_user_tokens_per_s": [
+    21.46
+   ],
+   "vram_peak_mib": 7463
+  },
+  {
+   "model": "Qwen3.6-35B-A3B",
+   "users": 2,
+   "makespan_s": 15.87,
+   "http_ok": 2,
+   "total": 2,
+   "completion_tokens": [
+    200,
+    200
+   ],
+   "walls_s": [
+    15.71,
+    15.87
+   ],
+   "finish_reasons": [
+    "length",
+    "length"
+   ],
+   "errors": [],
+   "agg_tokens_per_s": 25.2,
+   "per_user_tokens_per_s": [
+    12.73,
+    12.6
+   ],
+   "vram_peak_mib": 7463
+  },
+  {
+   "model": "Qwen3.6-35B-A3B",
+   "users": 4,
+   "makespan_s": 41.08,
+   "http_ok": 4,
+   "total": 4,
+   "completion_tokens": [
+    200,
+    200,
+    200,
+    200
+   ],
+   "walls_s": [
+    26.12,
+    25.22,
+    41.08,
+    40.93
+   ],
+   "finish_reasons": [
+    "length",
+    "length",
+    "length",
+    "length"
+   ],
+   "errors": [],
+   "agg_tokens_per_s": 19.47,
+   "per_user_tokens_per_s": [
+    7.66,
+    7.93,
+    4.87,
+    4.89
+   ],
+   "vram_peak_mib": 7463
+  }
+ ]
+}

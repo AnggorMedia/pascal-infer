@@ -1,0 +1,12 @@
+[package]
+name = "pascal-models"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pascal-gguf = { path = "../pascal-gguf" }
+pascal-quant = { path = "../pascal-quant" }
+pascal-tok = { path = "../pascal-tok" }
+anyhow.workspace = true

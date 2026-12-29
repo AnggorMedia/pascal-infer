@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pascal-inferd",
+    "crates/pascal-sched",
+    "crates/pascal-mem",
+    "crates/pascal-gguf",
+    "crates/pascal-tok",
+    "crates/pascal-quant",
+    "crates/pascal-models",
+    "crates/pascal-kernels-ffi",
+    "crates/pascal-plan",
+    "crates/pascal-expert",
+    "crates/pascal-moe",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"          # JANGAN 2024: rustc di CT 102 = 1.83.0 (lihat AGENTS.md Jebakan #2)
+rust-version = "1.83"
+license = "MIT"
+
+[workspace.dependencies]
+libc = "0.2"
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+lto = "thin"
+panic = "abort"
+codegen-units = 1
+opt-level = 3
