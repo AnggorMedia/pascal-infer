@@ -359,3 +359,11 @@ since the last pascal request) runs.
   now error by design until the docs/09 §2 parity items are built.
   Qwen3.8-27B and Ternary-Bonsai-27B are retired from the catalogue
   (unsupported IQ1S kernel / TQ2_0 parser type).
+
+- Admin parity for the public paid gateway (2026-12-29, RESULTS 93):
+  per-key caps are now editable after creation (PATCH + "Atur limit"
+  dialog; enforcement verified live — second rapid `/v1` call at
+  rpmLimit=1 returns 429), and admins can add/edit/delete manual
+  catalog models in the portal UI (`/admin/models`), with upstream
+  sync preserving `source='manual'` rows. Payment/top-up rails remain
+  out of scope: `maxBudget`/spend accounting is internal metering.
