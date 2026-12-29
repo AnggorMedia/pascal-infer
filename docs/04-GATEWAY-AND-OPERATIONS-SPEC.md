@@ -1,3 +1,5 @@
+> **Historical design document (December 2025, Indonesian body).** Predates the production architecture in docs/10-12; retained for provenance. Current documentation: README.md and docs/10-12.
+
 # 04 — Spesifikasi AI Gateway API, Quantum Scheduler, & Operasional PVE/CT 102
 
 Dokumen ini menetapkan bagaimana **`pascal-inferd`** melayani trafik multi-user & multi-session dari **Corvus Gateway (CT 103)**, **LiteLLM (`:4000`)**, **Open WebUI (`:3000`)**, dan **Coding Agents**, serta cara tuning host Proxmox (PVE) & CT 102.

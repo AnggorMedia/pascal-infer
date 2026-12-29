@@ -11,3 +11,4 @@ ops/f5b-backup-*/
 ops/*.bak-*
 scripts/__pycache__/
 crates/pascal-moe/native/*.so
+__pycache__/

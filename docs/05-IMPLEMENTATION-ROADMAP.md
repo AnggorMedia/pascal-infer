@@ -1,3 +1,5 @@
+> **Historical design document (December 2025, Indonesian body).** Predates the production architecture in docs/10-12; retained for provenance. Current documentation: README.md and docs/10-12.
+
 # 05 — Implementation Roadmap & Acceptance Plan (`Phase 0` – `Phase 6`)
 
 Dokumen ini adalah panduan eksekusi bertahap bagi AI Builder / Engineer yang mengimplementasikan **`pascal-infer`** di `CT 102:/opt/ai-stack/pascal-infer`. **Setiap fase memiliki Gerbang Kelulusan (*Acceptance Gate*) terukur**—jangan lanjut ke fase berikutnya sebelum gerbang fase saat ini lulus 100%.

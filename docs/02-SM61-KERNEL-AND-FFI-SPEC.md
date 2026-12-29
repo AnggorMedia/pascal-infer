@@ -1,3 +1,5 @@
+> **Historical design document (December 2025, Indonesian body).** Predates the production architecture in docs/10-12; retained for provenance. Current documentation: README.md and docs/10-12.
+
 # 02 — Spesifikasi Kernel CUDA 12 `sm_61`, CPU AVX2, dan Kontrak FFI
 
 Dokumen ini mendefinisikan batas eksak antara **Rust Runtime** dan **Native Compute Library (`libpascal_sm61`)** beserta aturan implementasi kernel khusus chip **GP104 Pascal `sm_61` (Quadro P4000)** dan CPU **Intel Core i5-8400T (AVX2)**.

@@ -1,148 +1,152 @@
-# 11 — Rencana Ganti Penuh Engine ke Mullama (pengganti llama-swap + Strata + Atomic)
+# 11 — Plan to Fully Replace the Engine with Mullama (replacing llama-swap + Strata + Atomic)
 
-Status: **RENCANA** — menunggu keputusan pemilik per fase (disusun 2026-12-26
-dari seluruh bukti sesi F0–F5, trial vLLM, dan trial mullama lanjutan 70).
-Dokumen ini adalah rencana; tidak ada perubahan produksi yang dilakukan
-oleh dokumen ini sendiri.
+Status: **PLAN** — awaiting per-phase owner decisions (drafted 2026-12-26
+from all F0–F5 session evidence, the vLLM trial, and the Mullama trial,
+RESULTS entry 70). This document is a plan; it makes no production change
+by itself.
 
-## 1. Tujuan & batasan yang diakui sejak awal
+> Outcome note (2026-12-28): the owner chose the pascal-infer production
+> path instead (`docs/12`). This Mullama plan is retained for analysis;
+> head-to-head measurements are in RESULTS entry 83.
 
-Tujuan pemilik: satu engine (mullama) menggantikan semua engine yang ada,
-dengan multi-session dan multi-user tetap berjalan, dan ambang
-per-request ≥10 t/s.
+## 1. Goal & non-negotiable physical limits
 
-Batasan fisik yang tidak bisa dinegosiasi di kartu 8 GB ini:
+Owner goal: one engine (Mullama) replaces all existing engines, with
+multi-session and multi-user working, and a per-request floor of ≥10 tok/s.
 
-- Mullama adalah **llama.cpp** (fork `local-llm-net/llama.cpp` cabang
-  `mullama-parity`) — kernel yang sama dengan `llama-server` incumbent.
-  Ia bukan engine baru yang lebih cepat; nilai tambahnya adalah daemon:
-  context-pool per model, multi-residency dengan eviction LRU,
-  manajemen model, dan API OpenAI/Ollama dalam satu proses.
-- Daemon mullama **tidak mengekspos `--cpu-moe`/moe-cache** (terverifikasi
-  dari source: hanya field tak terpakai di `sys.rs`; tidak ada di
-  ModelParams/config daemon). MoE besar karenanya hanya bisa
-  partial-offload per-layer (`gpu_layers` per-load tersedia).
-- Backend khusus yang hari ini memberi kecepatan MoE tidak punya padanan
-  di mullama: Strata (Qwen3.6 37 t/s, Inkling) dan Atomic (Qwen4exp).
+Physical limits on this 8 GB card that cannot be negotiated away:
 
-## 2. Matriks migrasi per model (21 model LiteLLM)
+- Mullama is **llama.cpp** (fork `local-llm-net/llama.cpp`, branch
+  `mullama-parity`) — the same kernels as the incumbent `llama-server`.
+  It is not a faster new engine; its added value is the daemon:
+  per-model context pools, multi-residency with LRU eviction, model
+  management, and an OpenAI/Ollama API in one process.
+- The Mullama daemon **does not expose `--cpu-moe`/moe-cache**
+  (verified from source: only an unused field in `sys.rs`; absent from
+  ModelParams/daemon config). Large MoE models can therefore only be
+  partial-offloaded per layer (`gpu_layers` per load is available).
+- Specialized backends that give today's MoE speeds have no Mullama
+  equivalent: Strata (Qwen3.6 37 tok/s, Inkling) and Atomic (Qwen4exp).
 
-Kolom "jalur mullama" adalah perkiraan jujur dari bukti yang ada;
-Phase 0 di bawah wajib membuktikan baris yang ditandai *verify*.
+## 2. Per-model migration matrix (21 LiteLLM models)
 
-| Model | Engine hari ini | Jalur mullama | Ekspektasi |
+The "Mullama path" column is an honest estimate from available evidence;
+Phase 0 below must prove every row marked *verify*.
+
+| Model | Engine today | Mullama path | Expectation |
 |---|---|---|---|
-| Qwen2.5-Coder-1.5B | llama.cpp p2 | native, full GPU | sama cepat (±62 t/s) |
-| DeepSeek-R1-7B | llama.cpp p2 | native, full GPU | sama |
-| Qwen2.5-Coder-7B | llama.cpp p2 (belum di LiteLLM) | native, full GPU | sama (perlu pendaftaran LiteLLM) |
-| Qwen3.5-4B, Spark-X2.6 | llama.cpp p4/p2 | native (`qwen35`) | sama (kernel sama persis) |
-| DeepSeek-V4-Pro-9B, Ornith-1.5 | llama.cpp p2 | native (`qwen35`) | sama |
-| LFM3, LFM3-Omni | llama.cpp p2 | *verify* (`lfm3` di fork) | sama bila didukung |
-| Qwen3-VL-4B (+Thinking) | llama.cpp p2 no-mmproj | *verify* (`qwen3vl` teks) | sama bila teks jalan |
-| LFM2.5-24B (MoE) | llama.cpp cpu-moe | partial layers / tanpa cpu-moe | **turun** — ukur di Phase 0 |
-| gpt-oss-20b (MoE) | llama.cpp cpu-moe | partial layers | **turun** — ukur |
-| gemma-4-26B (MoE) | llama.cpp cpu-moe | partial layers | **turun** — ukur |
-| Qwen3-VL-30B (MoE) | llama.cpp cpu-moe | partial layers | **turun** — ukur |
-| Qwen3-Coder-30B (MoE) | llama.cpp cpu-moe p2 | partial layers | **turun** dari 35–40 t/s agregat |
-| Qwen3.6-35B-A3B | **Strata** 37 t/s | partial layers terukur 9,2 t/s @ngl12 | **turun besar** — keputusan sadar pemilik |
-| Qwen4-35B-A3B (+Unc.) | **Atomic** 25–45 t/s | *verify* (`qwen4exp` di fork belum terbukti) | kemungkinan **tidak jalan** |
-| Inkling-2-Mini (+IQ2) | **Strata** | *verify* (`inkling2_loop` ada di registry fork, llama.cpp b12600+) | belum teruji |
-| Qwen3.8-27B, Ternary-27B | llama.cpp tight/ngl36 | partial layers | tetap lambat (sama-sama terikat CPU) |
+| Qwen2.5-Coder-1.5B | llama.cpp p2 | native, full GPU | same speed (±62 tok/s) |
+| DeepSeek-R1-7B | llama.cpp p2 | native, full GPU | same |
+| Qwen2.5-Coder-7B | llama.cpp p2 (not yet in LiteLLM) | native, full GPU | same (needs LiteLLM registration) |
+| Qwen3.5-4B, Spark-X2.6 | llama.cpp p4/p2 | native (`qwen35`) | same (identical kernels) |
+| DeepSeek-V4-Pro-9B, Ornith-1.5 | llama.cpp p2 | native (`qwen35`) | same |
+| LFM3, LFM3-Omni | llama.cpp p2 | *verify* (`lfm3` in fork) | same if supported |
+| Qwen3-VL-4B (+Thinking) | llama.cpp p2 no-mmproj | *verify* (text `qwen3vl`) | same if text runs |
+| LFM2.5-24B (MoE) | llama.cpp cpu-moe | partial layers / no cpu-moe | **drops** — measure in Phase 0 |
+| gpt-oss-20b (MoE) | llama.cpp cpu-moe | partial layers | **drops** — measure |
+| gemma-4-26B (MoE) | llama.cpp cpu-moe | partial layers | **drops** — measure |
+| Qwen3-VL-30B (MoE) | llama.cpp cpu-moe | partial layers | **drops** — measure |
+| Qwen3-Coder-30B (MoE) | llama.cpp cpu-moe p2 | partial layers | **drops** from 35–40 tok/s aggregate |
+| Qwen3.6-35B-A3B | **Strata** 37 tok/s | partial layers measured 9.2 tok/s @ngl12 | **large drop** — conscious owner decision |
+| Qwen4-35B-A3B (+Unc.) | **Atomic** 25–45 tok/s | *verify* (`qwen4exp` in fork unproven) | possibly **does not run** |
+| Inkling-2-Mini (+IQ2) | **Strata** | *verify* (`inkling2_loop` in fork registry, llama.cpp b12600+) | untested |
+| Qwen3.8-27B, Ternary-27B | llama.cpp tight/ngl36 | partial layers | stays slow (both CPU-bound) |
 
-## 3. Arsitektur target
+## 3. Target architecture
 
 ```
-User (per key/team, cap F3 tetap) ──► LiteLLM :4000 (tidak berubah)
-                                            │  api_base per model →
+User (per key/team, F3 caps unchanged) ──► LiteLLM :4000 (unchanged)
+                                            │  per-model api_base →
                                             ▼
-                                   Mullama daemon (satu proses)
-                                   ├─ registry model (alias/path GGUF lokal)
+                                   Mullama daemon (single process)
+                                   ├─ model registry (local GGUF alias/path)
                                    ├─ per-model: gpu_layers, context_size,
-                                   │  context_pool_size (slot sesi)
-                                   ├─ LRU eviction saat tekanan VRAM
-                                   └─ /metrics Prometheus (sudah ada di mullama)
+                                   │  context_pool_size (session slots)
+                                   ├─ LRU eviction under VRAM pressure
+                                   └─ Prometheus /metrics (already in Mullama)
 ```
 
-Keputusan konfigurasi yang harus diambil di Phase 0–1:
+Configuration decisions to take in Phase 0–1:
 
-- **Satu daemon vs dua**: satu daemon menyederhanakan operasi tetapi
-  `gpu_layers`/context-pool bersifat global-ish per load; dua daemon
-  (port berbeda, LiteLLM route per model ke daemon yang tepat) memberi
-  isolasi VRAM per kelompok model dengan harga dua proses. Rekomendasi
-  rencana: **satu daemon** dulu, ukur eviction; pecah bila perlu.
-- **Residency sets**: VRAM bukan dialokasikan per-model secara statis di
-  mullama — ia memuat sampai tekanan lalu evict LRU. Untuk profil
-  latensi yang dapat diprediksi, kelompok model populer harus selalu
-  muat bersamaan: set awal yang terukur muat adalah
-  {1.5B (ctx4096) + R1-7B (ctx4096)} = 7795 MiB. Set MoE-besar tidak
-  pernah muat bersama model lain — perilakunya menjadi seperti
-  llama-swap (muat-saat-diminta, evict yang lain) dengan biaya load
-  ulang yang harus diukur per model.
-- **CPU threading**: pool konteks × threads/core — source mullama sendiri
-  memperingatkan oversubscription (`N contexts × n_threads` menenggelamkan
-  CPU). Di CT 4 vCPU, setting awal yang waras: threads=2, pool=2–4,
-  divalidasi di semua uji konkurensi.
+- **One daemon vs two**: one daemon simplifies operations but
+  `gpu_layers`/context-pool are global-ish per load; two daemons
+  (different ports, LiteLLM routes per model to the right daemon) give
+  per-group VRAM isolation at the price of two processes. Plan
+  recommendation: **one daemon** first, measure eviction; split if needed.
+- **Residency sets**: VRAM is not statically allocated per model in
+  Mullama — it loads until pressure, then LRU-evicts. For predictable
+  latency, popular model groups must always fit together: the measured
+  co-resident set is {1.5B (ctx4096) + R1-7B (ctx4096)} = 7795 MiB.
+  A large-MoE set never fits with anything else — its behavior becomes
+  like llama-swap (load-on-demand, evict others) with per-model reload
+  costs that must be measured.
+- **CPU threading**: context pool × threads/core — Mullama's own source
+  warns about oversubscription (`N contexts × n_threads` drowns the
+  CPU). On a 4-vCPU container, sane initial settings: threads=2,
+  pool=2–4, validated in every concurrency test.
 
-## 4. Fase eksekusi (masing-masing dengan gate + rollback)
+## 4. Execution phases (each with gate + rollback)
 
-Semua fase memakai harness karakterisasi yang sama (prompt kanonik
-F5-0, metrik per-request, ambang ≥10 t/s) dan pola backup yang sudah
-terbukti (dump `LiteLLM_ProxyModelTable` + PATCH api_base per model;
-llama-swap config tidak disentuh sampai fase terakhir).
+All phases use the same characterization harness (canonical F5-0 prompts,
+per-request metrics, ≥10 tok/s floor) and the proven backup pattern
+(`LiteLLM_ProxyModelTable` dump + per-model `api_base` PATCH;
+llama-swap config untouched until the final phase).
 
-- **Phase 0 — verifikasi kemampuan fork** (staging, tanpa menyentuh
-  routing produksi): load-test tiap arsitektur `*verify*` di atas di
-  binary rilis resmi (qwen4exp, inkling2, lfm3, qwen3vl-teks,
-  spark2_5); ukur MoE partial-offload untuk Qwen3.6/Coder-30B/gemma/
-  gpt-oss/LFM2.5 pada beberapa titik gpu_layers. Output: matriks
-  final "jalan / tidak / kecepatan" per model. Gate: tidak ada model
-  yang diklaim bisa migrasi tanpa baris ukur ini.
-- **Phase 1 — pilot subset kecil**: daemon mullama staging melayani
-  {1.5B, R1-7B} (sudah terbukti bersamaan); LiteLLM route kedua model
-  dialihkan; uji Open WebUI + konkurensi 4-user campuran; gerbang:
-  per-user ≥10 t/s pada 2+2, nol 5xx, VRAM ≤7900 MiB.
-- **Phase 2 — gelombang dense**: model dense llama.cpp-native
-  (Qwen3.5-4B, Spark, V4-Pro, Ornith, Coder-7B, LFM3 bila lulus
-  Phase 0) dimigrasi per model dengan karakterisasi sebelum/sesudah.
-  Daemon yang sama atau kedua — diputuskan dari data eviction Phase 1.
-- **Phase 3 — gelombang MoE llama.cpp**: Coder-30B, gemma-4, gpt-oss,
-  LFM2.5, VL-30B dengan gpu_layers hasil Phase 0; gerbang per model
-  ≥10 t/s pada 1 sesi dan tidak ada regresi kualitas (harness F5).
-  Model yang gagal gerbang tetap di llama-swap (daemon lama belum
-  dimatikan — penggantian penuh hanya terjadi bila semua baris lulus).
-- **Phase 4 — model khusus**: Qwen3.6 (Strata→mullama partial) dan
-  Qwen4/Inkling hanya bila Phase 0 membuktikan jalan **dan** pemilik
-  menyetujui penurunan kecepatan tertulis per model. Bila Qwen4exp
-  tidak didukung fork, jalur ini berhenti di Atomic — dinyatakan
-  eksplisit, bukan disembunyikan.
-- **Phase 5 — dekomisioning**: bila dan hanya bila Phase 1–4 lulus
-  untuk seluruh katalog yang ditargetkan: llama-swap + container
-  Strata/Atomic dimatikan, mullama dijadikan layanan systemd dengan
-  registry final, backup config lama disimpan. Rollback di fase mana
-  pun langkah ini = kembalikan api_base dari dump F5b (terbukti <1 mnt).
+- **Phase 0 — fork capability verification** (staging, no production
+  routing touched): load-test every *verify* architecture above on the
+  official release binary (qwen4exp, inkling2, lfm3, qwen3vl-text,
+  spark2_5); measure MoE partial-offload for Qwen3.6/Coder-30B/gemma/
+  gpt-oss/LFM2.5 at several `gpu_layers` points. Output: final
+  "runs / doesn't run / speed" matrix per model. Gate: no model claimed
+  migratable without its measurement row.
+- **Phase 1 — small-subset pilot**: staging Mullama daemon serves
+  {1.5B, R1-7B} (already proven co-resident); LiteLLM routes for both
+  models switched; Open WebUI + mixed 4-user concurrency test; gate:
+  per-user ≥10 tok/s at 2+2, zero 5xx, VRAM ≤7900 MiB.
+- **Phase 2 — dense wave**: llama.cpp-native dense models (Qwen3.5-4B,
+  Spark, V4-Pro, Ornith, Coder-7B, LFM3 if Phase 0 passes) migrated
+  per model with before/after characterization. Same daemon or second
+  — decided from Phase 1 eviction data.
+- **Phase 3 — llama.cpp MoE wave**: Coder-30B, gemma-4, gpt-oss,
+  LFM2.5, VL-30B with Phase-0 `gpu_layers`; per-model gate ≥10 tok/s
+  single-session and no quality regression (F5 harness). Models that
+  fail the gate stay on llama-swap (old daemon not shut down — full
+  replacement happens only if every row passes).
+- **Phase 4 — special models**: Qwen3.6 (Strata→Mullama partial) and
+  Qwen4/Inkling only if Phase 0 proves they run **and** the owner
+  approves the written per-model speed drop. If the fork doesn't
+  support qwen4exp, this path stops at Atomic — stated explicitly,
+  not hidden.
+- **Phase 5 — decommissioning**: if and only if Phases 1–4 pass for
+  the entire targeted catalogue: shut down llama-swap + Strata/Atomic
+  containers, make Mullama a systemd service with the final registry,
+  archive old configs. Rollback at any phase = restore `api_base` from
+  the F5b dump (proven <1 min).
 
-## 5. Kapasitas yang ditargetkan (dari hitungan lanjutan 73)
+## 5. Targeted capacity (from entry-73 calculations)
 
-- Skenario pilot (1.5B+R1 bersamaan): 4 slot generate, ±10 t/s per-user
-  pada campuran penuh → ±6–7 user online berkelanjutan.
-- Skenario dense penuh (satu model dense residen, pool 4): setara
-  profil incumbent F2 (±22 t/s per-user pada 4 sesi) karena kernel sama.
-- MoE besar: kapasitas ditentukan hasil ukur Phase 0/3 per model;
-  ekspektasi jujurnya di bawah Strata/Atomic hari ini — inilah harga
-  utama "satu engine untuk semua" dan harus disetujui sadar oleh pemilik
-  per model, bukan diterima diam-diam.
+- Pilot scenario (1.5B+R1 co-resident): 4 generate slots, ±10 tok/s
+  per user fully mixed → ±6–7 sustained online users.
+- Full dense scenario (one resident dense model, pool 4): equals the
+  incumbent F2 profiles (±22 tok/s per user at 4 sessions) because the
+  kernels are identical.
+- Large MoE: capacity is whatever Phase 0/3 measures per model; the
+  honest expectation is below today's Strata/Atomic — that is the main
+  price of "one engine for everything" and must be a conscious
+  per-model owner decision, not silently accepted.
 
-## 6. Risiko utama
+## 6. Main risks
 
-1. **Fork drift**: mullama mengikat fork llama.cpp-nya sendiri
-   (`mullama-parity`); pembaruan upstream dan perbaikan kernel tidak
-   mengalir otomatis — biaya pemeliharaan nyata yang harus dihitung.
-2. **Eviction tak terduga**: LRU di bawah tekanan VRAM dapat meng-evict
-   model yang sedang hangat di tengah sesi panjang; mitigasi: residency
-   set sadar-budget per fase, bukan mengandalkan eviction.
-3. **Thread oversubscription**: pool besar × threads default dapat
-   melumpuhkan CPU 4-core (peringatan dari source mereka sendiri);
-   semua uji konkurensi wajib memakai setting threads final.
-4. **Kematangan daemon**: proyek muda (v0.5.x); CLI/dev UX masih kasar
-   (teramati: loop auto-start daemon saat smoke test). Perlu hardening
-   operasional (systemd unit, log rotation, healthcheck) sebelum prod.
+1. **Fork drift**: Mullama binds its own llama.cpp fork
+   (`mullama-parity`); upstream updates and kernel fixes don't flow
+   automatically — a real maintenance cost to budget for.
+2. **Surprise eviction**: LRU under VRAM pressure can evict a warm
+   model mid-long-session; mitigation: budget-aware residency sets per
+   phase, not reliance on eviction.
+3. **Thread oversubscription**: large pool × default threads can cripple
+   a 4-core CPU (their own source warns); every concurrency test must
+   use the final thread settings.
+4. **Daemon maturity**: young project (v0.5.x); CLI/dev UX still rough
+   (observed: daemon auto-start loop during smoke test). Needs
+   operational hardening (systemd unit, log rotation, healthcheck)
+   before production.

@@ -1,3 +1,5 @@
+> **Historical design document (December 2025, Indonesian body).** Predates the production architecture in docs/10-12; retained for provenance. Current documentation: README.md and docs/10-12.
+
 # Laporan Recon Engine Inference — CT 102 `llm-core`, Quadro P4000 8 GB (sm_61)
 
 Tanggal recon: 2026-12-21. Semua pembacaan READ-ONLY (`pct pull` / `pct exec ... grep`). Tidak ada file di CT 102 yang diubah.

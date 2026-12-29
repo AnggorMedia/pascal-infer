@@ -1,55 +1,56 @@
-# Laporan Benchmark — pascal-infer (CT 102, Quadro P4000 sm_61)
+# Benchmark Report — pascal-infer (CT host, Quadro P4000 sm_61)
 
-_Ringkasan hasil terukur per 2026-12-22. Angka mentah per eksperimen ada di
-`bench/RESULTS.md`; dokumen ini hanya ringkasan gate dan tabel utama._
+_Measured summary as of 2026-12-22. Raw per-experiment numbers are in
+`bench/RESULTS.md`; this document is only the gate summary and main tables._
 
-## Ringkasan gate
+## Gate summary
 
-| Gate | Target | Status | Bukti |
+| Gate | Target | Status | Evidence |
 |---|---|---|---|
-| Gate-4 Qwen3-Coder-30B | ≥17 t/s, VRAM ≤7.424 MiB | **LULUS** (18,3–20,8 t/s, 7.408 MiB) | `gpu_decode` 512 langkah |
-| Gate-4 Qwen3.6-35B | ≥19 t/s, VRAM ≤7.424 MiB | **LULUS** (19,7–20,5 t/s, puncak nvidia-smi 7.409 MiB) | polling host PVE |
-| Gate-4 Qwen4-35B | ≥20 t/s | **LULUS** (20,2–20,4 t/s @512, cache hangat) | RPP=2 universal + fusion; lihat RESULTS lanjutan 12 |
-| Gate-5 multi-sesi | 4 sesi @ ≥20 t/s (agregat ≥80) | **BELUM** (SSM+attn batched terpasang & paritas eksak: agregat Qwen4 2 slot 28,9 / 4 slot 44,5 / 8 slot 62,1 tok/s; bottleneck sisa = dekuantisasi kernel matvec) | RESULTS lanjutan 18 |
-| Gate-7 sidecar/hibernate | Mode A attach <1s; Mode B restore <2,5s; A→B→A 20× tanpa OOM/korupsi KV | **SEBAGIAN** (park/restore sesi engine terbukti paritas-eksak incl. file .pskp; anti-thrash min-dwell + 503 terpasang & teruji; Mode A terblokir dense GPU engine/Gate-3; uji 20× belum) | RESULTS lanjutan 22 |
-| Gate-6 server | 6 sesi 60 mnt tanpa crash/leak; SSE <30 mdtk/token | **SEBAGIAN** (soak formal 60 mnt LULUS fungsional: 2.668 request 0 error, VRAM datar 7.409 MiB, RSS naik bentuk-tangga mengikuti working-set expert lalu plateau; SSE <30 mdtk fisik tak tercapai pada ~20 t/s) | RESULTS lanjutan 16-17 + uji endpoint |
+| Gate-4 Qwen3-Coder-30B | ≥17 tok/s, VRAM ≤7,424 MiB | **PASS** (18.3–20.8 tok/s, 7,408 MiB) | `gpu_decode` 512 steps |
+| Gate-4 Qwen3.6-35B | ≥19 tok/s, VRAM ≤7,424 MiB | **PASS** (19.7–20.5 tok/s, `nvidia-smi` peak 7,409 MiB) | host PVE polling |
+| Gate-4 Qwen4-35B | ≥20 tok/s | **PASS** (20.2–20.4 tok/s @512, warm cache) | universal RPP=2 + fusion; see RESULTS entry 12 |
+| Gate-5 multi-session | 4 sessions @ ≥20 tok/s (aggregate ≥80) | **NOT YET** (batched SSM+attn installed & exact parity: Qwen4 aggregate 2 slots 28.9 / 4 slots 44.5 / 8 slots 62.1 tok/s; remaining bottleneck = matvec dequantization) | RESULTS entry 18 |
+| Gate-7 sidecar/hibernate | Mode A attach <1 s; Mode B restore <2.5 s; A→B→A 20× without OOM/KV corruption | **PARTIAL** (engine session park/restore proven exact incl. `.pskp` files; min-dwell anti-thrash + 503 installed & tested; Mode A blocked by dense GPU engine/Gate-3; 20× test not run) | RESULTS entry 22 |
+| Gate-6 server | 6 sessions 60 min no crash/leak; SSE <30 ms/token | **PARTIAL** (formal 60-min soak PASS functionally: 2,668 requests 0 errors, flat VRAM 7,409 MiB, RSS stepped up following expert working set then plateaued; physical SSE <30 ms/token not achieved at ~20 tok/s) | RESULTS entries 16–17 + endpoint tests |
 
-## Decode 1 sesi (ctx 512, 512 langkah, dalam pagar 7.408 MiB)
+## Single-session decode (ctx 512, 512 steps, inside the 7,408 MiB fence)
 
-| Model | t/s | Hit | Catatan |
+| Model | tok/s | Hit | Notes |
 |---|---|---|---|
-| Qwen3.6-35B-A3B-MTP (qwen35moe) | 19,7–20,5 | 72–74% | SSM GDN + full-attn q-gate |
-| Qwen3-Coder-30B-A3B Q3_K_XL | 18,3–20,8 | 92–93% | variansi host ±15% antar-run |
-| Qwen4-35B-A3B GSQ IQ3_XXS | 20,2–20,4 (cache hangat) | 77,1% (GPU) | hyper-connection + PLE; sisa miss dilayani CPU tail |
+| Qwen3.6-35B-A3B-MTP (qwen35moe) | 19.7–20.5 | 72–74% | SSM GDN + full-attn q-gate |
+| Qwen3-Coder-30B-A3B Q3_K_XL | 18.3–20.8 | 92–93% | ±15% host variance between runs |
+| Qwen4-35B-A3B GSQ IQ3_XXS | 20.2–20.4 (warm cache) | 77.1% (GPU) | hyper-connection + PLE; remaining misses served by CPU tail |
 
-## Multi-session (round-robin sekuensial vs batch lockstep)
+## Multi-session (sequential round-robin vs lockstep batch)
 
-| Konfigurasi | Agregat | Per-slot |
+| Configuration | Aggregate | Per slot |
 |---|---|---|
-| 2 slot sekuensial | 18,85 tok/s | 9,43 t/s |
-| 2 slot batch | 23,51 tok/s | 11,76 t/s |
-| 4 slot sekuensial | 18,79 tok/s | 4,70 t/s |
-| 4 slot batch | 27,04 tok/s | 6,76 t/s |
-| 8 slot batch | 27,76 tok/s | 3,47 t/s |
+| 2 slots sequential | 18.85 tok/s | 9.43 tok/s |
+| 2 slots batch | 23.51 tok/s | 11.76 tok/s |
+| 4 slots sequential | 18.79 tok/s | 4.70 tok/s |
+| 4 slots batch | 27.04 tok/s | 6.76 tok/s |
+| 8 slots batch | 27.76 tok/s | 3.47 tok/s |
 
-Isolasi state antar-slot terbukti: token keluaran per slot identik 100%
-dengan referensi single-slot (teacher-forcing, urutan berbeda per slot).
-Agregat mentok ~28 tok/s karena bagian per-slot (SSM, atensi, expert)
-masih dieksekusi sekuensial di dalam langkah batch.
+Per-slot state isolation proven: per-slot output tokens identical 100%
+to single-slot reference (teacher forcing, different order per slot).
+Aggregate ceilings at ~28 tok/s because per-slot sections (SSM,
+attention, experts) still execute sequentially inside the batch step.
 
-## Soak pendek (server, bukan soak 60 menit Gate-6)
+## Short soak (server, not the 60-min Gate-6 soak)
 
-24 request chat sekuensial+paralel (3 burst × 4) + 1 stream:
-semua respons valid, 0 error tercatat di `/metrics`, VRAM stabil
-7.409 MiB, RSS proses tumbuh karena halaman mmap expert yang tersentuh
-(bukan kebocoran heap yang terlihat). Soak 6 sesi 60 menit belum dijalankan.
+24 sequential+parallel chat requests (3 bursts × 4) + 1 stream:
+all responses valid, 0 errors in `/metrics`, stable VRAM
+7,409 MiB, process RSS grew from touched mmap expert pages (not a
+visible heap leak). The 6-session 60-minute soak had not been run at
+report time.
 
-## Batasan yang masih berlaku
+## Limitations still in force (at report time)
 
-- Qwen4: konteks >2048 token ditolak (sparse indexer belum diimplementasikan).
-- Server v1: satu generasi dalam satu waktu per model (batching antar-request
-  lockstep di thread engine), greedy saja, prefill token-demi-token.
-- Mode A sidecar (dense co-resident) belum ada; Mode B setara unload/reload
-  model sudah ada (`POST /admin/unload`).
-- Cutover produksi (LiteLLM → :18100) **belum dilakukan** dan menunggu
-  persetujuan eksplisit pemilik sistem setelah Gate-6 lulus penuh.
+- Qwen4: contexts >2048 tokens rejected (sparse indexer not yet implemented).
+- Server v1: one generation at a time per model (lockstep batching
+  between requests in the engine thread), greedy only, token-by-token prefill.
+- Mode A sidecar (dense co-resident) not yet present; Mode B equivalent
+  unload/reload already exists (`POST /admin/unload`).
+- Production cutover (LiteLLM → :18100) **not yet performed**, awaiting
+  explicit system-owner approval after Gate-6 fully passes.

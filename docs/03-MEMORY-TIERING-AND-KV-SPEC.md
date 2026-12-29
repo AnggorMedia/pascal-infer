@@ -1,3 +1,5 @@
+> **Historical design document (December 2025, Indonesian body).** Predates the production architecture in docs/10-12; retained for provenance. Current documentation: README.md and docs/10-12.
+
 # 03 — Spesifikasi 4-Tier Memory Hierarchy, VRAM Slab Broker, & Hybrid KV Store
 
 Dokumen ini merinci mekanisme penghematan VRAM pada **`pascal-infer`** melalui manajemen memori 4-tier eksplisit (**VRAM → Pinned RAM → In-Engine LZ4 + Host Zram → NVMe SSD**) tanpa mengorbankan target kecepatan **`>= 20 tok/s`**.

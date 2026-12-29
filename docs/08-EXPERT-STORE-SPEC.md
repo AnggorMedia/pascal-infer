@@ -1,3 +1,5 @@
+> **Historical design document (December 2025, Indonesian body).** Predates the production architecture in docs/10-12; retained for provenance. Current documentation: README.md and docs/10-12.
+
 # 08 — Spesifikasi ExpertStore (tiering VRAM / RAM / zram / NVMe)
 
 Status: **selesai** — crate `pascal-expert` (T4.2).

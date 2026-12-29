@@ -1,340 +1,344 @@
-# 12 — Rencana Run Production Engine `pascal-infer` di CT 102 `llm-core`
+# 12 — Production Run Plan for the `pascal-infer` Engine
 
-Status: **Fase 0–2 dieksekusi 2026-12-28 atas persetujuan pemilik (tanpa soak;
-verifikasi fungsional sebagai gantinya); Tier 1+2 terpromosi, Tier 3 (Spark/LFM3 kemudian terpromosi) menunggu
-keputusan eksplisit per-model untuk sisanya.** Lihat catatan eksekusi di §10. Dokumen ini adalah tindak lanjut keputusan F5b (RESULTS
-lanjutan 67) dan desain `docs/10` (pendekatan terpilih C); ia tidak
-menggantikan gate per-fase `docs/06`.
+Status: **Phases 0–2 executed 2026-12-28 with owner approval (soak waived;
+functional verification instead); Tier 1+2 promoted, Tier 3 (Spark/LFM3
+promoted subsequently) pending per-model owner decisions for the rest.**
+See the execution notes in §10. This document follows up the F5b decision
+(RESULTS entry 67) and the design in `docs/10` (chosen approach C); it does
+not replace the per-phase gates in `docs/06`.
 
-## 1. Tujuan, prinsip, dan batas yang diakui sejak awal
+## 1. Goals, non-negotiable principles, acknowledged limits
 
-Tujuan: menjadikan `pascal-inferd` engine produksi untuk model-model yang
-sudah terbukti di staging (16 model) **tanpa big-bang cutover**, dengan
-keuntungan terukur yang sudah dibuktikan sesi-sesi sebelumnya:
-multi-user semodel yang sesungguhnya (pascal 4-konkurensi 1.5B:
-36 t/s/user vs mullama 16,5 — RESULTS 83) dan cakupan arsitektur terluas
-di GPU `sm_61` ini.
+Goal: make `pascal-inferd` the production engine for the models already
+proven in staging (16 models) **without a big-bang cutover**, using the
+measured advantages from previous sessions: true same-model multi-user
+concurrency (pascal 4-concurrent 1.5B: 36 tok/s/user vs mullama 16.5 —
+RESULTS 83) and the broadest architecture coverage on this `sm_61` GPU.
 
-Prinsip yang tidak ditawar (berasal dari insiden F5b, bukan teori):
+Non-negotiable principles (learned from the F5b incident, not theory):
 
-1. **Tidak ada promosi tanpa arbiter lintas-engine yang bekerja.** Trial
-   F5b membuktikan: 1.5B pascal residen (5269 MiB) membuat request
-   Qwen3.6 via llama-swap gagal HTTP 500 setelah ±60 dtk, dan sebaliknya.
-   `POST /admin/unload` pascal bekerja manual, tetapi tidak ada yang
-   memicunya otomatis per-request.
-2. **Per-model, bukan per-engine.** Setiap model dipromosikan sendiri,
-   dengan gate angka dan rollback per-model (`ops/cutover-switch-models.sh`
-   dan `ops/rollback-cutover.sh` sudah mendukung daftar model sebagai
-   argumen; rollback penuh < 1 menit + auto-load llama-swap).
-3. **Setiap fase ditutup hanya bila gate-nya lulus dengan angka** yang
-   dicatat di `bench/RESULTS.md`, dan drill rollback benar-benar dijalankan.
-4. **Incumbent tetap jalan** untuk model di luar registry pascal dan
-   sebagai jalur rollback; tidak ada penghapusan konfigurasi llama-swap.
+1. **No promotion without a working cross-engine arbiter.** The F5b trial
+   proved: a resident pascal 1.5B (5269 MiB) makes Qwen3.6 requests via
+   llama-swap fail with HTTP 500 after ±60 s, and vice versa.
+   `POST /admin/unload` works manually, but nothing triggers it
+   automatically per request.
+2. **Per-model, not per-engine.** Each model is promoted individually,
+   with numeric gates and per-model rollback (`ops/cutover-switch-models.sh`
+   and `ops/rollback-cutover.sh` already accept model lists as arguments;
+   full rollback < 1 minute + llama-swap auto-load).
+3. **A phase closes only when its gate passes with numbers** recorded in
+   `bench/RESULTS.md`, and the rollback drill has actually been run.
+4. **The incumbent keeps running** for models outside the pascal registry
+   and as the rollback path; no llama-swap configuration is removed.
 
-## 2. State saat ini (CT 102, 2026-12-28)
+## 2. Current state (at plan time)
 
-- Jalur produksi: LiteLLM (`:4000`, 21 model) → llama-swap (`:8080`).
-  `pascal-inferd` systemd `disabled/inactive` (sejak rollback T8.5/F5b);
-  unit siap di `ops/systemd/pascal-inferd.service` (`Restart=always`,
-  bind `172.19.0.1:18100`, `TimeoutStartSec=300`).
-- Registry staging pascal (`ops/models.json`): **16 model**, semuanya
-  sudah melewati karakterisasi F5 vs incumbent (RESULTS 74–85):
+- Production path: LiteLLM (`:4000`, 21 models) → llama-swap (`:8080`).
+  `pascal-inferd` systemd `disabled/inactive` (since the T8.5/F5b
+  rollback); unit ready in `ops/systemd/pascal-inferd.service`
+  (`Restart=always`, bind `172.19.0.1:18100`, `TimeoutStartSec=300`).
+- Pascal staging registry (`ops/models.json`): **16 models**, all passed
+  F5 characterization vs the incumbent (RESULTS 74–85):
   Qwen3.6-35B-A3B, Qwen3-Coder-30B, Qwen4-35B-A3B, Qwen2.5-Coder-1.5B/7B,
   DeepSeek-R1-7B, Qwen3.5-4B, DeepSeek-V4-Pro-Qwen3.5, Ornith-1.5,
   Qwen3-VL-4B/30B-A3B, Gemma-4-26B-A4B, gpt-oss-20b, LFM3,
   LFM2.5-24B-A2B, Spark-X2.6.
-- Irisan katalog LiteLLM ∩ registry = **15 nama**, dengan satu pemetaan
-  nama yang wajib ditangani eksplisit (lihat §3). Di luar pascal:
-  LFM3-Omni-2B, Qwen3.8-27B, Ternary-Bonsai-27B, Qwen3-VL-4B-Thinking,
-  Inkling-2-Mini + Inkling-2-Mini-IQ2 (entri katalognya masih ada,
-  back-end-nya sudah tidak sehat — `api_base` IQ2 kosong — dan pemilik
-  menyatakan model Inkling sudah dihapus; keputusan pembersihan katalog
-  ada di §7). Pascal-only: Qwen2.5-Coder-7B (belum terdaftar di LiteLLM).
-- Aset yang sudah ada dan teruji: skrip cutover/rollback T8.5 (PATCH
-  `api_base` per model, nama model tidak berubah), backup DB F5b di
-  `ops/f5b-backup-20261226/`, `/admin/unload` pascal, anti-thrash
-  `PASCAL_MIN_DWELL_MS`, sesi persisten `session_id`, prefix-cache,
-  metrik `/metrics`.
-- Yang **belum** ada: (a) arbiter lintas-engine (shim yang meng-unload
-  llama-swap sebelum forward ke pascal + auto-unload idle di pascal),
-  (b) pemetaan nama LFM2.5, (c) registrasi LiteLLM untuk Qwen2.5-Coder-7B.
+- LiteLLM catalogue ∩ registry = **15 names**, with one name mapping that
+  must be handled explicitly (see §3). Outside pascal: LFM3-Omni-2B,
+  Qwen3.8-27B, Ternary-Bonsai-27B, Qwen3-VL-4B-Thinking, Inkling-2-Mini +
+  Inkling-2-Mini-IQ2 (catalogue entries still present, backend unhealthy —
+  IQ2 `api_base` empty — and the owner states the Inkling models were
+  deleted; catalogue cleanup decision in §7). Pascal-only:
+  Qwen2.5-Coder-7B (not yet registered in LiteLLM).
+- Existing, tested assets: T8.5 cutover/rollback scripts (PATCH
+  `api_base` per model, model name unchanged), F5b DB backup in
+  `ops/f5b-backup-20261226/`, pascal `/admin/unload`, anti-thrash
+  `PASCAL_MIN_DWELL_MS`, persistent `session_id` sessions, prefix cache,
+  `/metrics` endpoint.
+- Still missing: (a) cross-engine arbiter (shim that unloads llama-swap
+  before forwarding to pascal + idle auto-unload in pascal), (b) LFM2.5
+  name mapping, (c) LiteLLM registration for Qwen2.5-Coder-7B.
 
-## 3. Pemetaan nama (wajib beres sebelum Fase 2)
+## 3. Name mapping (must be settled before Phase 2)
 
-LiteLLM memanggil pascal dengan `model` = nama yang disetel skrip cutover.
-Pascal me-route berdasarkan `id` registry. Tabelnya:
+LiteLLM calls pascal with `model` = the name the cutover script sets.
+Pascal routes by registry `id`:
 
-| LiteLLM `model_name` | `litellm_params.model` hari ini | `id` registry pascal | Aksi |
+| LiteLLM `model_name` | `litellm_params.model` today | pascal registry `id` | Action |
 |---|---|---|---|
-| LFM2.5-24B | LFM2.5-24B | **LFM2.5-24B-A2B** | Tambah alias di registry pascal **atau** parameterkan skrip cutover dengan peta nama |
-| Gemma-4-26B-A4B | gemma-4-26B-A4B | Gemma-4-26B-A4B | Skrip menyetel `model` = `model_name` → cocok |
-| Ornith-1.5 | openai/Ornith-1.5 | Ornith-1.5 | Skrip menyetel `model` = `model_name` → cocok |
-| 13 model lain | == nama LiteLLM | == nama LiteLLM | Langsung cocok |
-| — (tidak ada) | — | Qwen2.5-Coder-7B | Registrasi model baru di LiteLLM (pola F3: provider `openai/Qwen2.5-Coder-7B`, `api_base` llama-swap dulu, PATCH saat promosi) |
+| LFM2.5-24B | LFM2.5-24B | **LFM2.5-24B-A2B** | Add alias in pascal registry **or** parameterize the cutover script with a name map |
+| Gemma-4-26B-A4B | gemma-4-26B-A4B | Gemma-4-26B-A4B | Script sets `model` = `model_name` → matches |
+| Ornith-1.5 | openai/Ornith-1.5 | Ornith-1.5 | Script sets `model` = `model_name` → matches |
+| 13 other models | == LiteLLM name | == LiteLLM name | Direct match |
+| — (none) | — | Qwen2.5-Coder-7B | Register a new model in LiteLLM (F3 pattern: provider `openai/Qwen2.5-Coder-7B`, `api_base` llama-swap first, PATCH on promotion) |
 
-Verifikasi tiap baris = request probe via LiteLLM setelah PATCH
-mengembalikan HTTP 200 + konten benar (bukan sekadar `api_base` berubah —
-skrip T8.5 sudah memverifikasi ini, pertahankan).
+Verification per row = probe request via LiteLLM after PATCH returns
+HTTP 200 + correct content (not merely `api_base` changed — the T8.5
+script already verifies this; keep it).
 
-## 4. Pendekatan yang dipertimbangkan
+## 4. Approaches considered
 
-### A. Pascal primary untuk subset registry + arbiter dua sisi (direkomendasikan)
+### A. Pascal primary for the registry subset + two-way arbiter (recommended)
 
-Arbiter = shim proxy kecil di depan route pascal (atau middleware di
-pascal-inferd sendiri) yang, sebelum memuat model pascal, meng-unload
-model llama-swap via `POST /api/models/unload`; ditambah **auto-unload
-idle di pascal** (bebaskan VRAM setelah N detik tanpa request, agar
-model llama-swap bisa termuat lagi). Komponen baru yang perlu dibangun
-dan diuji tersendiri — inilah satu-satunya blocker struktural.
+Arbiter = small proxy shim in front of the pascal route (or middleware
+inside pascal-inferd) that, before loading a pascal model, unloads the
+llama-swap model via `POST /api/models/unload`; plus **idle auto-unload
+in pascal** (free VRAM after N idle seconds so llama-swap models can load
+again). New production component that must be built and tested on its
+own — the single structural blocker.
 
-- Kelebihan: semua 21 model katalog tetap tersedia; konkurensi semodel
-  pascal penuh; Qwen3.6 dkk. bisa dipromosikan tanpa mengorbankan model
-  eksotik.
-- Kekurangan: komponen produksi baru; switch lintas-engine berharga
-  ±60–90 dtk (load model) sehingga dwell minimum wajib agresif
-  (anti-thrash per-engine digabung, lihat Fase 1).
+- Pros: all 21 catalogue models stay available; full pascal same-model
+  concurrency; Qwen3.6 et al. can be promoted without sacrificing exotic
+  models.
+- Cons: new production component; cross-engine switches cost ±60–90 s
+  (model load), so minimum dwell must be aggressive (combined
+  per-engine anti-thrash, see Phase 1).
 
-### B. Pascal primary subset, model llama-swap-only tidak tersedia selama pascal residen
+### B. Pascal primary subset; llama-swap-only models unavailable while pascal is resident
 
-Desain T8.5 asli: promosikan juga model default (Qwen3.6) agar pascal
-menjadi engine utama; 6 model di luar registry tidak bisa dilayani
-selama pascal memegang GPU.
+Original T8.5 design: promote the default model (Qwen3.6) too so pascal
+becomes the main engine; the 6 models outside the registry cannot be
+served while pascal holds the GPU.
 
-- Kelebihan: tanpa komponen baru; skrip yang ada langsung dipakai.
-- Kekurangan: regresi ketersediaan yang terlihat pengguna; setiap
-  request model eksotik saat pascal residen = HTTP 500 (terbukti F5b),
-  bukan antre — kecuali operator meng-unload manual. Hanya dapat
-  diterima bila pemilik memutuskan 6 model itu memang boleh hilang
-  dari layanan aktif.
+- Pros: no new component; existing scripts used as-is.
+- Cons: user-visible availability regression; every exotic-model request
+  while pascal is resident = HTTP 500 (proven in F5b), not a queue —
+  unless an operator unloads manually. Acceptable only if the owner
+  decides those 6 models may leave active service.
 
-### C. Tetap incumbent penuh sampai arbiter ada
+### C. Stay fully on the incumbent until the arbiter exists
 
-Pascal tetap staging; promosi per-model ditunda sampai Fase 1 selesai.
+Pascal stays in staging; per-model promotion deferred until Phase 1 is
+done. This is actually the **current state** and the safe default if
+Phases 0/1 are not done. Not an end strategy — just a safe starting point.
 
-- Ini sebenarnya **keadaan saat ini** dan posisi aman default bila
-  Fase 0/1 tidak dikerjakan. Bukan strategi akhir — hanya titik awal
-  yang aman.
+**Recommendation: A, with C as the Phase 0 state, and B only as an
+explicit per-model owner decision in Phase 3.** Rationale: the sole
+reason to push pascal into production is same-model multi-user +
+16-model coverage; B sacrifices 6 catalogue models unnecessarily, and
+the F5b failure mode (HTTP 500, not graceful degradation) would recur
+on every exotic request.
 
-**Rekomendasi: A, dengan C sebagai keadaan Fase 0, dan B hanya sebagai
-keputusan eksplisit pemilik untuk model-model tertentu di Fase 3.**
-Alasan: satu-satunya alasan pascal didorong ke produksi adalah
-multi-user semodel + cakupan 16 model; B mengorbankan 6 model katalog
-tanpa perlu, dan kerusakan F5b (HTTP 500, bukan degrade anggun) akan
-terulang pada setiap request eksotik.
+## 5. Execution phases (each with gate + rollback)
 
-## 5. Fase eksekusi (masing-masing dengan gate + rollback)
+Common promotion gates (from D1–D4 + measured): HTTP 5xx errors < 1%
+during soak, pascal VRAM ≤ 7408 MiB fence (never > 7900), per-user
+≥ 50% of single-stream at 4 same-model users, TTFT ≤ 2× serial,
+rollback drill < 5 minutes wall-clock including the llama-swap model
+loading and answering 200 again.
 
-Gate umum semua fase promosi (dari D1–D4 + terukur): error HTTP 5xx
-< 1% pada soak, VRAM pascal ≤ pagar 7408 MiB (tak pernah > 7900),
-per-user ≥ 50% single-stream pada 4 user semodel, TTFT ≤ 2× serial,
-drill rollback < 5 menit wall-clock termasuk model llama-swap termuat
-lagi menjawab 200.
+### Phase 0 — Foundations (no production change)
 
-### Fase 0 — Fondasi (tanpa perubahan produksi)
+- [ ] Name mapping §3 settled (LFM2.5 alias **or** name map in script;
+      chosen at implementation time, recorded here).
+- [ ] LiteLLM registration for Qwen2.5-Coder-7B (defaults to llama-swap).
+- [ ] Fresh backups of LiteLLM DB + `llama-swap/config.yaml` +
+      `litellm_config.yaml` (`*.backup-prod-YYYYMMDD`), outside the repo.
+- [ ] Production baseline recorded: per-model latency/errors from
+      LiteLLM/llama-swap logs of the last week as soak comparator.
+- Gate: no user-visible behavior change.
 
-- [ ] Pemetaan nama §3 beres (alias LFM2.5 **atau** peta nama di skrip;
-      dipilih saat implementasi, dicatat di sini).
-- [ ] Registrasi LiteLLM Qwen2.5-Coder-7B (default ke llama-swap).
-- [ ] Backup segar DB LiteLLM + `llama-swap/config.yaml` + `litellm_config.yaml`
-      (`*.backup-prod-YYYYMMDD`), di luar repo.
-- [ ] Baseline produksi tercatat: latency/error per model dari log
-      LiteLLM/llama-swap seminggu terakhir sebagai pembanding soak.
-- Gate: tidak ada perubahan perilaku terlihat pengguna.
+### Phase 1 — Cross-engine arbiter
 
-### Fase 1 — Arbiter lintas-engine
+- [ ] Shim: intercept requests to pascal (pre-load) → check resident
+      llama-swap model/VRAM → `POST /api/models/unload` → wait for VRAM
+      < threshold → forward. The shim listens on a port separate from
+      staging (proposed `172.19.0.1:18101`); the cutover script points
+      at the shim via `NEW_BASE`, while direct pascal (`:18100`) stays
+      for staging/debug. Dwell: never unload more than 1× per
+      `PASCAL_MIN_DWELL_MS` (align 2500 ms + load time).
+- [ ] Idle auto-unload in pascal-inferd: env `PASCAL_IDLE_UNLOAD_SECS`
+      (0 = off, default for this session); after idle, use the same
+      unload path as `/admin/unload`. Persistent session files
+      (`session_id`, `.pskp`) are not deleted by unload — verify in the
+      Phase 1 test that sessions reload after the model reloads.
+- [ ] Two-way collision test in staging: (i) llama-swap resident →
+      pascal request enters; (ii) pascal resident → idle elapses →
+      llama-swap request loads 200. Run **without** operator touching
+      anything.
+- Gate: both directions pass 3× consecutively; switch times recorded;
+  no HTTP 500 on the triggering request or the next request to the
+  other engine.
+- Phase rollback: disable shim (bypass) + `PASCAL_IDLE_UNLOAD_SECS=0`;
+  LiteLLM/llama-swap untouched.
 
-- [ ] Shim: intercept request ke pascal (pre-load) → cek VRAM/model
-      residen llama-swap → `POST /api/models/unload` → tunggu VRAM
-      < threshold → forward. Shim mendengar di port terpisah dari
-      staging (usulan `172.19.0.1:18101`); skrip cutover diarahkan ke
-      shim via `NEW_BASE`, sedangkan pascal langsung (`:18100`) tetap
-      untuk staging/debug. Dwell: jangan unload-ulang lebih dari
-      1× per `PASCAL_MIN_DWELL_MS` (selaraskan 2500 ms + jeda load).
-- [ ] Auto-unload idle di pascal-inferd: env `PASCAL_IDLE_UNLOAD_SECS`
-      (0 = mati, default sesi ini); setelah idle, panggil jalur unload
-      yang sama dengan `/admin/unload`. Berkas sesi persisten
-      (`session_id`, `.pskp`) tidak dihapus oleh unload — verifikasi di
-      uji Fase 1 bahwa sesi termuat lagi setelah model dimuat ulang.
-- [ ] Uji tabrakan dua arah di staging: (i) llama-swap residen →
-      request pascal masuk; (ii) pascal residen → idle lewat →
-      request llama-swap termuat 200. Jalankan **tanpa** operator
-      menyentuh apa pun.
-- Gate: kedua arah lolos 3× berturut-turut; waktu switch tercatat;
-  tidak ada HTTP 500 pada request pemicu maupun request berikutnya
-  ke engine seberang.
-- Rollback fase: matikan shim (bypass) + `PASCAL_IDLE_UNLOAD_SECS=0`;
-  tidak menyentuh LiteLLM/llama-swap.
+### Phase 2 — One-model pilot (soak)
 
-### Fase 2 — Pilot satu model (soak)
+- First candidate: **Qwen2.5-Coder-1.5B** (small dense; F5b already
+  proved the LiteLLM→pascal path; small blast radius).
+  `systemctl enable --now pascal-inferd` (staging bind stays
+  `172.19.0.1:18100`; LiteLLM reaches it via bridge — proven in F5b),
+  then `ops/cutover-switch-models.sh Qwen2.5-Coder-1.5B`.
+- 48–72 h soak with real traffic. Gate: general §5 + daily sample
+  quality vs Phase 0 baseline (not token-exact; D1 sampled-quality
+  tolerance). Daily sample = canonical P1/P3/P4 cases of
+  `scripts/f5_characterize.py` against the promoted model.
+- Mandatory mid-soak rollback drill: `ops/rollback-cutover.sh
+  Qwen2.5-Coder-1.5B` (do not disable systemd first — prove the return
+  path), measure time to stable 200, re-promote only if drill clean.
 
-- Kandidat pertama: **Qwen2.5-Coder-1.5B** (dense kecil, F5b sudah
-  membuktikan jalur LiteLLM→pascal jalan; risiko blast kecil).
-  `systemctl enable --now pascal-inferd` (bind staging tetap
-  `172.19.0.1:18100`; LiteLLM menjangkau via bridge — terbukti F5b),
-  lalu `ops/cutover-switch-models.sh Qwen2.5-Coder-1.5B`.
-- Soak 48–72 jam dengan trafik nyata. Gate: §5 umum + bandingkan
-  kualitas jawaban sampel harian vs baseline Fase 0 (bukan token-exact;
-  toleransi sampled-quality D1). Sampel harian = kasus kanonik P1/P3/P4
-  `scripts/f5_characterize.py` terhadap model yang dipromosikan.
-- Rollback drill wajib di tengah soak: `ops/rollback-cutover.sh
-  Qwen2.5-Coder-1.5B` (jangan disable systemd dulu — buktikan jalur
-  baliknya), ukur waktu sampai 200 stabil, lalu promosikan ulang
-  hanya bila drill bersih.
+### Phase 3 — Tiered per-model promotion
 
-### Fase 3 — Promosi bertingkat per-model
+Order by risk tier (each model = §5 gate + ≥24 h soak):
 
-Urutan per tier risiko (tiap model = gate §5 + soak ≥ 24 jam):
+- **Tier 1 — dense, strongest parity:** Qwen3.5-4B, Qwen2.5-Coder-7B,
+  DeepSeek-R1-7B (reasoning_budget 128 in registry — re-verify the cap
+  stays 128 on the production path), Ornith-1.5, Qwen3-VL-4B.
+- **Tier 2 — main MoE (default group):** Qwen3.6-35B-A3B (already the
+  first registry entry, hence preloaded at systemd start),
+  Qwen3-Coder-30B, Qwen4-35B-A3B, DeepSeek-V4-Pro-Qwen3.5,
+  Qwen3-VL-30B-A3B (near-identical parity in F5; note P5 prefill
+  523 s vs incumbent 150 s for long prompts — record as TTFT caveat).
+- **Tier 3 — recorded caveats, explicit per-model owner decision:**
+  Gemma-4-26B-A4B (thought-channel looping on long-form; decode
+  ±5 tok/s vs incumbent ±16), gpt-oss-20b (P5 1041 s vs incumbent 197 s),
+  LFM2.5-24B (long prefill 3.3× slower), LFM3 (sampling repetition
+  P3/P4), Spark-X2.6 (P2/P5 looping exists in both engines; `<think>`
+  channel near-tie).
 
-- **Tier 1 — dense, paritas terkuat:** Qwen3.5-4B, Qwen2.5-Coder-7B,
-  DeepSeek-R1-7B (reasoning_budget 128 di registry — verifikasi ulang
-  roof-nya tetap 128 di jalan produksi), Ornith-1.5, Qwen3-VL-4B.
-- **Tier 2 — MoE utama (grup default):** Qwen3.6-35B-A3B (sudah entri
-  pertama registry sehingga ter-preload saat systemd start), Qwen3-Coder-30B,
-  Qwen4-35B-A3B, DeepSeek-V4-Pro-Qwen3.5, Qwen3-VL-30B-A3B
-  (paritas nyaris identik di F5; perhatikan prefill P5 523s vs 150s
-  incumbent untuk prompt panjang — catat sebagai caveat TTFT).
-- **Tier 3 — caveat tercatat, keputusan per-model oleh pemilik:**
-  Gemma-4-26B-A4B (looping channel thought pada long-form; decode
-  ±5 t/s vs incumbent ±16), gpt-oss-20b (P5 1041s vs 197s incumbent),
-  LFM2.5-24B (prefill panjang 3.3× lebih lambat), LFM3 (rep sampling
-  P3/P4), Spark-X2.6 (looping P2/P5 ada di kedua engine; channel
-  `<think>` near-tie).
+### Phase 4 — Steady state & catalogue decisions
 
-### Fase 4 — Steady state & keputusan katalog
+- Pascal = primary engine for the 16 registry models; llama-swap stays
+  for the 6 models outside the registry with the arbiter as switch
+  safeguard.
+- Owner decisions (§7) executed: clean Inkling entries from LiteLLM
+  (model deleted) or leave as dead entries; decide the fate of
+  LFM3-Omni-2B / Qwen3.8-27B / Ternary-Bonsai-27B /
+  Qwen3-VL-4B-Thinking (stay on llama-swap = needs the arbiter forever;
+  or retire).
+- Incumbent decommissioning criteria (if ever): no catalogue model
+  outside the registry **and** Tier 1–3 soak clean ≥ 2 weeks. Until
+  then llama-swap stays as the rollback path — this is not a mandatory
+  step.
 
-- Pascal = engine utama 16 model registry; llama-swap tetap untuk
-  6 model di luar registry dengan arbiter sebagai pengaman switch.
-- Keputusan pemilik (§7) dijalankan: bersihkan entri Inkling dari
-  LiteLLM (model sudah dihapus) atau biarkan sebagai entri mati;
-  putuskan nasib LFM3-Omni-2B / Qwen3.8-27B / Ternary-Bonsai-27B /
-  Qwen3-VL-4B-Thinking (tetap llama-swap = butuh arbiter selamanya;
-  atau pensiunkan).
-- Kriteria dekomisioning incumbent (bila pernah): tidak ada model
-  katalog di luar registry **dan** soak Tier 1–3 ≥ 2 minggu bersih.
-  Sampai titik itu llama-swap dipertahankan sebagai jalur rollback —
-  ini bukan langkah wajib.
+## 6. Operations & monitoring
 
-## 6. Operasional & monitoring
+- **Unit**: `systemctl enable pascal-inferd` only at Phase 2.
+  `PASCAL_IDLE_UNLOAD_SECS` is set in `ops/pascal-inferd.env`
+  (initial proposed value 600 — larger than any switch dwell).
+  `PASCAL_SIDECAR_PRELOAD=0` stays unless internal Mode A is evaluated
+  separately.
+- **Simple SLOs**: watch pascal `/metrics` (tps, queue, KV, VRAM,
+  expert hit-rate) + LiteLLM `/health/readiness` + VRAM > 7900 MiB
+  alarm via existing `nvidia-smi`/exporter. HTTP 500 from llama-swap
+  while pascal is resident = arbiter alarm (must not happen post-Phase 1).
+- **Manual rollback runbook** (if scripts fail): PATCH `api_base` back
+  to `http://llama-swap:8080/v1` via `ops/rollback-cutover.sh`,
+  `systemctl disable --now pascal-inferd`, verify one Qwen3.6 request
+  via LiteLLM returns 200. Target < 5 minutes (§5 gate). If a
+  `LiteLLM_ProxyModelTable` row is corrupted by manual PATCH, restore
+  from the Phase 0 SQL dump into the `litellm-db` database, then
+  restart the `litellm` container (same procedure as F5b recovery).
+- **Forbidden**: editing `llama-swap/config.yaml` / LiteLLM DB outside
+  the cutover scripts + Phase 0 backups; stopping other production
+  containers; loading pascal while VRAM serves production traffic
+  without the arbiter.
 
-- **Unit**: `systemctl enable pascal-inferd` hanya pada Fase 2.
-  `PASCAL_IDLE_UNLOAD_SECS` disetel di `ops/pascal-inferd.env`
-  (nilai awal usulan 600 — lebih besar dari dwell switch mana pun).
-  `PASCAL_SIDECAR_PRELOAD=0` dipertahankan kecuali Mode A internal
-  dievaluasi terpisah.
-- **Slo sederhana**: pantau `/metrics` pascal (tps, antrean, KV, VRAM,
-  hit-rate expert) + `/health/readiness` LiteLLM + alarm VRAM > 7900 MiB
-  di `nvidia-smi`/exporter yang sudah ada. HTTP 500 dari llama-swap
-  saat pascal residen = alarm arbiter (harusnya tidak terjadi pasca-Fase 1).
-- **Runbook rollback manual** (bila skrip gagal): PATCH balik
-  `api_base` → `http://llama-swap:8080/v1` per `ops/rollback-cutover.sh`,
-  `systemctl disable --now pascal-inferd`, verifikasi satu request
-  Qwen3.6 via LiteLLM 200. Target < 5 menit (gate §5). Bila baris
-  `LiteLLM_ProxyModelTable` terkorupsi oleh PATCH manual, restore dari
-  dump SQL backup Fase 0 ke DB `litellm-db`, lalu restart container
-  `litellm` (prosedur sama dengan pemulihan F5b).
-- **Dilarang**: mengedit `llama-swap/config.yaml` / LiteLLM DB di luar
-  skrip cutover + backup Fase 0; mematikan container produksi lain;
-  memuat pascal saat VRAM dipakai trafik produksi tanpa arbiter.
+## 7. Decisions needed from the owner
 
-## 7. Keputusan yang dibutuhkan pemilik
+1. Approve approach A (arbiter) as the main path? (Recommendation: yes.
+   Alternative B sacrifices 6 catalogue models while pascal is resident.)
+2. Initial `PASCAL_IDLE_UNLOAD_SECS` value (proposed 600 s) and minimum
+   cross-engine switch dwell.
+3. Phase 2 pilot = Qwen2.5-Coder-1.5B, or another model the owner trusts
+   more (e.g. Qwen3.5-4B)?
+4. Tier 3 (§5): promote with caveats, or defer per model? Specifically
+   Gemma4 (decode 3× slower than incumbent) and gpt-oss (P5 far slower)
+   — promotion means a user-visible speed regression for those models.
+5. Catalogue: delete Inkling-2-Mini/-IQ2 entries from LiteLLM now
+   (model already deleted), and the fate of the other 4 llama-only models?
+6. Qwen2.5-Coder-7B: register it in LiteLLM (1 new model) so it can be
+   promoted in Tier 1?
 
-1. Setujui pendekatan A (arbiter) sebagai jalur utama? (Rekomendasi: ya.
-   Alternatif B mengorbankan 6 model katalog selama pascal residen.)
-2. Nilai `PASCAL_IDLE_UNLOAD_SECS` awal (usulan 600 dtk) dan dwell
-   switch lintas-engine minimum.
-3. Pilot Fase 2 = Qwen2.5-Coder-1.5B, atau model lain yang pemilik
-   lebih percaya diri (mis. Qwen3.5-4B)?
-4. Tier 3 (§5): promosikan dengan caveat, atau tunda per-model?
-   Khusus Gemma4 (decode 3× lebih lambat dari incumbent) dan gpt-oss
-   (P5 jauh lebih lambat) — promosi berarti regresi kecepatan yang
-   terlihat pengguna untuk model itu.
-5. Katalog: hapus entri Inkling-2-Mini/-IQ2 dari LiteLLM sekarang
-   (model sudah dihapus), dan nasib 4 model llama-only lain?
-6. Qwen2.5-Coder-7B: daftarkan ke LiteLLM (1 model baru) agar bisa
-   dipromosikan Tier 1?
+## 8. Main risks
 
-## 8. Risiko utama
+- **Switch thrash**: an over-aggressive arbiter can flip engines per
+  request (±60–90 s/load). Mitigation: minimum dwell + idle-unload far
+  longer than real inter-request gaps; the Phase 1 gate measures this.
+- **Long prefill**: several pascal models (Gemma4, GPT-OSS, LFM2.5,
+  VL-30B) prefill far slower than the incumbent on long prompts — TTFT
+  regression visible before the first token. Recorded per model in
+  RESULTS 76–85; Tier 3 is where the conscious decision lives.
+- **Sampling defaults drift**: pascal registry defaults vs llama-swap
+  presets can differ per model (Spark already aligned to 0.7/0.9;
+  audit all 16 entries during Phase 2–3, including `reasoning_budget`).
+- **Persistent sessions**: pascal `session_id` stores KV snapshots on
+  disk; an engine migration mid-user-session means the old session
+  starts fresh on the other engine — acceptable, note it in per-model
+  release changelogs.
+- **One GPU only**: everything lives inside the 7408 MiB fence. No phase
+  may assume a second VRAM pool.
 
-- **Switch thrash**: arbiter yang terlalu agresif meng-unload bisa
-  membuat setiap request berganti engine (±60–90 dtk/load). Mitigasi:
-  dwell minimum + idle-unload yang jauh lebih panjang dari jeda antar
-  request pengguna nyata; gate Fase 1 mengukur ini.
-- **Prefill panjang**: beberapa model pascal (Gemma4, GPT-OSS, LFM2.5,
-  VL-30B) prefill jauh lebih lambat dari incumbent pada prompt panjang
-  — TTFT regresi terlihat sebelum token pertama. Tercatat per-model
-  di RESULTS 76–85; Tier 3 adalah tempat keputusan sadarnya.
-- **Sampling default bergeser**: defaults registry pascal vs preset
-  llama-swap bisa berbeda per model (sudah diselaraskan Spark 0.7/0.9;
-  audit semua 16 entri saat Fase 2–3, termasuk `reasoning_budget`).
-- **Sesi persisten**: `session_id` pascal menyimpan snapshot KV di disk;
-  migrasi engine di tengah sesi pengguna berarti sesi lama mulai baru
-  di engine seberang — dapat diterima, catat di changelog rilis per-model.
-- **GPU adalah satu-satunya**: semua rencana ini hidup dalam pagar
-  7408 MiB. Tidak ada fase yang boleh mengasumsikan VRAM kedua.
+## 10. Execution notes (2026-12-28)
 
-## 10. Catatan eksekusi (2026-12-28)
+The owner approved approach A and waived the soak requirement (duration
+gates replaced by per-phase functional verification). Deviation from the
+original plan: the arbiter was implemented **inside pascal-inferd**,
+not as a separate shim port —
 
-Pemilik menyetujui pendekatan A dan meniadakan kewajiban soak (gate
-durasi diganti verifikasi fungsional per fase di bawah). Deviasi dari
-rencana awal: arbiter diimplementasikan **di dalam pascal-inferd**,
-bukan shim port terpisah —
+- pre-load: the `load` closure calls llama-swap `POST /api/models/unload`
+  then waits for an empty status (max 30 s) before opening the model;
+- idle: env `PASCAL_IDLE_UNLOAD_SECS` in the engine loop; production set
+  to **300** in `ops/pascal-inferd.env`.
+- F5b-style collision test passed both ways (llama-swap Qwen3.6 resident →
+  pascal preload empties it → probe `408`; 25 s idle in test → VRAM free →
+  LiteLLM loads llama-swap again `408`).
 
-- pre-load: closure `load` memanggil `POST /api/models/unload` llama-swap
-  lalu menunggu status kosong (maks 30 dtk) sebelum membuka model;
-- idle: env `PASCAL_IDLE_UNLOAD_SECS` di loop engine; produksi disetel **300**
-  di `ops/pascal-inferd.env`.
-- Uji tabrakan gaya-F5b lulus dua arah (llama-swap Qwen3.6 residen →
-  preload pascal mengosongkan → probe `408`; idle 25 dtk pada uji →
-  VRAM bebas → LiteLLM memuat llama-swap lagi `408`).
+Phase 0: full DB backup `ops/prod-backup-20261228/litellm-full.sql` +
+configs; name mapping in cutover/rollback scripts (`LFM2.5-24B` →
+`LFM2.5-24B-A2B`; `openai/` prefix preserved for Ornith-1.5 and
+Qwen2.5-Coder-7B — without it LiteLLM rejects the PATCH);
+Qwen2.5-Coder-7B registered in LiteLLM (catalogue now 22).
 
-Fase 0: backup DB penuh `ops/prod-backup-20261228/litellm-full.sql` +
-config; pemetaan nama di skrip cutover/rollback (`LFM2.5-24B` →
-`LFM2.5-24B-A2B`; prefiks `openai/` dipertahankan untuk Ornith-1.5 dan
-Qwen2.5-Coder-7B — tanpa itu PATCH ditolak LiteLLM); Qwen2.5-Coder-7B
-terdaftar di LiteLLM (katalog kini 22).
+Phase 2 (pilot): `systemctl enable --now pascal-inferd` (idle 300 s),
+promoted Qwen2.5-Coder-1.5B, clean non-stream + streaming probes,
+**full rollback drill with the official scripts** (route back to
+llama-swap answered 200, systemd stopped by the script), clean re-promotion.
 
-Fase 2 (pilot): `systemctl enable --now pascal-inferd` (idle 300 dtk),
-promosi Qwen2.5-Coder-1.5B, probe non-stream + streaming bersih,
-**drill rollback penuh dengan skrip resmi** (route kembali ke
-llama-swap menjawab 200, systemd mati oleh skrip), promosi ulang bersih.
-
-Lanjutan sesi yang sama — Tier 1 + Tier 2 terpromosi (11 model kini di
-pascal, masing-masing terprobe HTTP 200 `408` stop via LiteLLM):
+Same session continued — Tier 1 + Tier 2 promoted (11 models now on
+pascal, each probed HTTP 200 `408` stop via LiteLLM):
 Qwen2.5-Coder-1.5B, Qwen3.5-4B, Qwen2.5-Coder-7B, DeepSeek-R1-7B,
 Ornith-1.5, Qwen3-VL-4B, Qwen3.6-35B-A3B, Qwen3-Coder-30B, Qwen4-35B-A3B,
 DeepSeek-V4-Pro-Qwen3.5, Qwen3-VL-30B-A3B. Tier 3 (Gemma4, GPT-OSS,
-LFM2.5, LFM3, Spark) dan 6 model di luar registry tetap di llama-swap,
-**menunggu keputusan eksplisit pemilik per-model** (§7.4–7.5 belum
-dijawab selain peniadaan soak). Konsekuensi yang diterima: request ke
-model llama-swap saat pascal masih residen dapat gagal sampai
-idle-unload (≤300 dtk sejak request pascal terakhir) berjalan.
+LFM2.5, LFM3, Spark) and 6 non-registry models stayed on llama-swap,
+**awaiting explicit per-model owner decisions** (§7.4–7.5 unanswered
+besides the soak waiver). Accepted consequence: requests to llama-swap
+models while pascal is resident may fail until idle-unload (≤300 s
+since the last pascal request) runs.
 
-- Susulan (sesi berikutnya, atas persetujuan pemilik): entri Inkling
-  dihapus dari katalog LiteLLM (20 model); Spark-X2.6 + LFM3 terpromosi
-  (13 model di pascal — Tier 3 tersisa Gemma4/GPT-OSS/LFM2.5);
-  audit sampling: 1.5B ditambah `reasoning_budget=128` (sebelumnya
-  hilang vs preset), Gemma4 diselaraskan (temp 1.0/top_p 0.95/rb128)
-  untuk promosi masa depan; preset proxy Qwen3.6/Qwen4 (strata/atomic)
-  tidak ter-audit dari config llama-swap. Mode A dievaluasi dan
-  **diaktifkan**: 1.5B terdeteksi sidecar (reserve 2176 MiB), preload
-  3,1 dtk, alternating probe 1,4s/0,3s tanpa reload, VRAM total
-  7501 MiB — `PASCAL_SIDECAR_PRELOAD=1` dipertahankan.
+- Follow-up (next session, owner-approved): Inkling entries deleted
+  from the LiteLLM catalog (20 models); Spark-X2.6 + LFM3 promoted
+  (13 models on pascal — Tier 3 remaining: Gemma4/GPT-OSS/LFM2.5);
+  sampling audit: 1.5B gained `reasoning_budget=128` (previously missing
+  vs preset), Gemma4 aligned (temp 1.0/top_p 0.95/rb128) for future
+  promotion; Qwen3.6/Qwen4 proxy presets (strata/atomic) not auditable
+  from llama-swap config. Mode A evaluated and **enabled**: 1.5B detected
+  as sidecar (reserve 2176 MiB), preload 3.1 s, alternating probes
+  1.4 s/0.3 s without reload, total VRAM 7501 MiB —
+  `PASCAL_SIDECAR_PRELOAD=1` kept.
 
-- Pelengkap (sesi berikutnya): Tier 3 tersisa ikut terpromosi atas
-  persetujuan pemilik — Gemma-4-26B-A4B, gpt-oss-20b, LFM2.5-24B
-  (peta rollback Gemma ke `gemma-4-26B-A4B` huruf kecil diperbaiki
-  dulu). **16/16 model registry kini di pascal**; katalog LiteLLM
-  20 model (16 pascal + 4 llama-swap: LFM3-Omni-2B, Qwen3-VL-4B-Thinking,
-  Qwen3.8-27B, Ternary-Bonsai-27B). Caveat kecepatan Tier 3 tetap
-  berlaku (Gemma4 decode lambat + artefak `<turn|>` di ekor jawaban
-  probe; GPT-OSS/LFM2.5 prefill panjang lambat) dan diterima pemilik.
+- Completion (following session): remaining Tier 3 promoted with
+  owner approval — Gemma-4-26B-A4B, gpt-oss-20b, LFM2.5-24B
+  (Gemma rollback map to lowercase `gemma-4-26B-A4B` fixed first).
+  **16/16 registry models now on pascal**; LiteLLM catalogue
+  20 models (16 pascal + 4 llama-swap: LFM3-Omni-2B, Qwen3-VL-4B-Thinking,
+  Qwen3.8-27B, Ternary-Bonsai-27B). Tier 3 speed caveats stand
+  (Gemma4 slow decode + `<turn|>` tail artifact on probe answers;
+  GPT-OSS/LFM2.5 slow long prefill) and were accepted by the owner.
 
-## 9. Di luar cakupan dokumen ini
+- QA follow-up (RESULTS 89–90): two further registry additions
+  promoted (Qwen3-VL-4B-Thinking, LFM3-Omni-2B — Omni excluded from
+  forced thinking so it answers directly), repetition penalty +
+  render/split/think-guard fixes, ctx raised to 16384 for most models,
+  and the streaming UTF-8 detokenizer fix. Catalogue now
+  20 = 18 pascal + 2 llama-swap (Qwen3.8-27B, Ternary-Bonsai-27B).
 
-- Mode A co-resident internal pascal (dense sidecar + MoE) sebagai
-  fitur produksi — server sudah mendukungnya; evaluasinya adalah
-  pekerjaan terpisah setelah Fase 2, bukan prasyarat.
-- Mullama sebagai daemon subset (`docs/11`) — posisi komplementernya
-  tidak berubah oleh rencana ini.
-- Model >10 GB (Qwen3.8-27B, Ternary) — tetap notch di luar jangkauan
-  VRAM penuh; nasibnya keputusan §7.5.
+## 9. Out of scope for this document
+
+- Internal Mode A co-residency (dense sidecar + MoE) as a production
+  feature — the server already supports it; its evaluation is separate
+  work after Phase 2, not a prerequisite.
+- Mullama as a subset daemon (`docs/11`) — its complementary position
+  is unchanged by this plan.
+- Models >10 GB (Qwen3.8-27B, Ternary) — outside full-VRAM reach;
+  their fate is the §7.5 decision.
