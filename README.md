@@ -22,6 +22,30 @@ The server (`pascal-inferd`, Rust + CUDA) speaks the OpenAI API
 `reasoning_content` separation) and serves **18 GGUF models** on one
 8 GB P4000, including 26B–35B MoE models via paged expert cache.
 
+> **Status: experimental / demo.** `pascal-infer` runs in production on
+> the reference host and passes a per-model characterization harness
+> against the incumbent engines, but it is **not** a finished,
+> general-purpose inference engine. Several targets of the original
+> blueprint (`docs/01`) remain unmet, including:
+>
+> - **Single-stream speed**: still trails the specialized incumbents
+>   (e.g. Qwen4 ~23.5 tok/s vs Atomic's 40–45 tok/s warm; the original
+>   Gate-5 target of 4 sessions × ≥20 tok/s each was formally waived
+>   after measuring a ~60 tok/s aggregate ceiling at 4 sessions).
+> - **Long-context prefill**: several MoE models prefill 3–5× slower
+>   than llama.cpp on multi-thousand-token prompts (TTFT regression).
+> - **Gemma-4 decode** (~5 tok/s vs ~16 incumbent) and heavier
+>   sampling-time repetition/looping on some models — behavioral
+>   parity is sampled-quality, not token-exact.
+> - **Unsupported models**: Qwen3.8-27B (IQ1S kernel missing) and
+>   Ternary-Bonsai-27B (TQ2_0 parser type unknown); >10 GB dense
+>   models generally do not fit.
+>
+> APIs, config formats, and env knobs may still change between
+> releases. Treat this as a research-grade engine that is proven on
+> one specific host/card combination — not yet a drop-in replacement
+> for llama.cpp on arbitrary Pascal hardware.
+
 ## Highlights
 
 - **True multi-user concurrency on one model.** Continuous batching with
@@ -71,6 +95,31 @@ Full benchmark logs and the production rollout record are in
 `bench/RESULTS.md` (summary) and `docs/12-PASCAL-PRODUCTION-RUN-PLAN.md`.
 Caveats per model (prefill speed on long contexts, sampling behavior) are
 documented there and in `docs/BENCHMARK-PRODUCTION.md`.
+
+## How it compares with other engines tested on this card
+
+All engines below were measured on the same Quadro P4000 host during
+design and validation (`docs/07-BENCHMARK-ENGINE-PEMBANDING.md`,
+`docs/BENCHMARK-PRODUCTION.md`, `bench/RESULTS.md`):
+
+| Engine | Single-stream decode | Multi-user behavior | VRAM / residency | Coverage & limits |
+|---|---|---|---|---|
+| **llama.cpp** (via llama-swap) | Strong: 1.5B ~56 tok/s, R1-7B ~28, Qwen3.5-4B p4 89.9 tok/s aggregate | `--parallel` slots exist (2 parallel ≈ 1.79× serial); MoE models effectively serial or CPU-offloaded (~11–19 tok/s) | Per-model presets; exclusive groups, one resident model at a time | Broadest format support; the incumbent baseline everything is measured against |
+| **Strata** (PolyStrata containers) | Qwen3.6 up to 37.3 tok/s short-stream, 21–37 range | `--parallel 1` only; second user queues in full | 7,411 MiB for one model | Specialized per-model containers; fast but single-slot |
+| **Atomic Engine** | Qwen4 40–45 tok/s warm (best Qwen4 decode on this card); prompt processing 132–347 tok/s | One request at a time, no internal batching | 7,377–8,039 MiB — essentially no headroom, OOM-prone | Qwen4exp specialist; tokenizer must be extracted per model beforehand |
+| **bmoe** | Qwen3.6 17.1–17.9 tok/s (CUDA ≈ Vulkan) | — | ~7,552–7,636 MiB | Bottleneck identified as expert RAM→GPU transfer (~2 GiB/s), not compute |
+| **colibri** | Qwen3.6 19.7 tok/s; Qwen4 13.3–15.8 tok/s | — | Most frugal: 5,839 MiB (Qwen4) | Solid mid-pack engine; prompt processing modest |
+| **ghost-infer** | Coder-30B 9.5 tok/s; Ornith-9B dense 30.1 tok/s | Single-request | ~8,013 MiB for Coder-30B | Prefill is flat ~11.5 tok/s at any prompt length (unbatched prefill path); fails qwen4exp, qwen2, and IQ2_XXS 27B models |
+| **Mullama 0.5.1** (llama.cpp fork daemon) | 1.5B 55.1 tok/s, R1-7B 27.6 tok/s single-stream | Time-slicing: 1.5B drops to 16.5 tok/s/user at 4 concurrent | True multi-model co-residency (1.5B + R1-7B = 7,795 MiB) with LRU eviction | No `--cpu-moe` (Qwen3.6 partial layers ~9.2 tok/s); qwen4exp unverified in its fork |
+| **vLLM** (official image) | — | — | — | Does not run: current PyTorch wheels require `sm_75`+; `sm_61` is unsupported upstream |
+| **pascal-infer** (this project) | Mid-pack single-stream: Qwen4 ~23.5, R1-7B ~14, 1.5B ~32 tok/s | **Best same-model concurrency measured**: 1.5B ~36 tok/s/user at 4 concurrent (~145 aggregate); per-user speed does not collapse | Hard 7,408 MiB fence; Mode A sidecar co-residency; cross-engine arbiter with the incumbent | Widest verified coverage on this card (18 models incl. 26B–35B MoE full-GPU); weakest at long-context prefill and Gemma-4 decode |
+
+Reading guide: if you need the fastest *single* stream for Qwen4,
+Atomic-class specialists win; for the fastest *concurrent* small-model
+serving, pascal-infer and Mullama lead in opposite regimes (aggregate
+throughput vs single-stream latency); for maximum model coverage on
+one 8 GB Pascal card — including 35B MoE full-GPU — pascal-infer is
+currently the only option exercised in production.
 
 ## Model coverage (18 GGUF models, all verified in production)
 
