@@ -333,12 +333,29 @@ since the last pascal request) runs.
   and the streaming UTF-8 detokenizer fix. Catalogue now
   20 = 18 pascal + 2 llama-swap (Qwen3.8-27B, Ternary-Bonsai-27B).
 
-## 9. Out of scope for this document
+- Mode A co-resident internal pascal (dense sidecar + MoE) sebagai
+  fitur produksi — server sudah mendukungnya; evaluasinya adalah
+  pekerjaan terpisah setelah Fase 2, bukan prasyarat.
+- Mullama sebagai daemon subset (`docs/11`) — posisi komplementernya
+  tidak berubah oleh rencana ini.
+- Model >10 GB (Qwen3.8-27B, Ternary) — tetap notch di luar jangkauan
+  VRAM penuh; nasibnya keputusan §7.5.
 
-- Internal Mode A co-residency (dense sidecar + MoE) as a production
-  feature — the server already supports it; its evaluation is separate
-  work after Phase 2, not a prerequisite.
-- Mullama as a subset daemon (`docs/11`) — its complementary position
-  is unchanged by this plan.
-- Models >10 GB (Qwen3.8-27B, Ternary) — outside full-VRAM reach;
-  their fate is the §7.5 decision.
+- Full replacement executed 2026-12-29 (owner directive): the ai-angodia
+  portal now talks to pascal-inferd directly
+  (`UPSTREAM_DIRECT_URL=http://192.168.0.111:18100/v1`, 18-model
+  catalogue, alias map in `.env.local`). CT 102 prerequisites were
+  completed the same day: bind `0.0.0.0:18100` and rotation of the API
+  key from the dummy `sk-local` to a random 64-hex secret (also PATCHed
+  into the 18 LiteLLM routes during transition). The gateway cutover
+  rollback drill exposed and fixed an `.env.local` permission bug in
+  `scripts/cutover-pascal.sh` (rollback restored mode 0600 → service
+  EACCES; fixed by normalizing to 0640 `root:chatportal` after every
+  env write/restore, gateway commit `64709b8`). After end-to-end portal
+  verification (login, streaming chats saved for Qwen3.6 / 1.5B / LFM3),
+  the legacy containers were stopped (not removed): `litellm`,
+  `open-webui`, `llama-swap` — one `docker start` each rolls back.
+  Portal admin Keys/Usage pages that bridge the LiteLLM management API
+  now error by design until the docs/09 §2 parity items are built.
+  Qwen3.8-27B and Ternary-Bonsai-27B are retired from the catalogue
+  (unsupported IQ1S kernel / TQ2_0 parser type).
