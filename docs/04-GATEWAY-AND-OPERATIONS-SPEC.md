@@ -1,45 +1,63 @@
-> **Historical design document (December 2025, Indonesian body).** Predates the production architecture in docs/10-12; retained for provenance. Current documentation: README.md and docs/10-12.
+# 04 — AI Gateway API Specification, Quantum Scheduler, & PVE/CT Operations
 
-# 04 — Spesifikasi AI Gateway API, Quantum Scheduler, & Operasional PVE/CT 102
-
-Dokumen ini menetapkan bagaimana **`pascal-inferd`** melayani trafik multi-user & multi-session dari **Corvus Gateway (CT 103)**, **LiteLLM (`:4000`)**, **Open WebUI (`:3000`)**, dan **Coding Agents**, serta cara tuning host Proxmox (PVE) & CT 102.
+This document specifies how **`pascal-inferd`** serves multi-user &
+multi-session traffic from **Corvus Gateway**, **LiteLLM (`:4000`)**,
+**Open WebUI (`:3000`)**, and **Coding Agents**, plus how to tune the
+Proxmox (PVE) host and container.
 
 ---
 
-## 1. Kontrak HTTP API (OpenAI-Compatible + Ekstensi Gateway)
+## 1. HTTP API Contract (OpenAI-Compatible + Gateway Extensions)
 
-Server `pascal-inferd` dibangun di atas `axum` + `tokio` (Rust), mendengarkan di `0.0.0.0:8080` (di dalam container `ai-net`) atau `127.0.0.1:18100` (saat uji staging di host CT 102).
+The `pascal-inferd` server is built on `axum` + `tokio` (Rust), listening
+on `0.0.0.0:8080` (inside the container network) or `127.0.0.1:18100`
+(staging tests on the host).
 
-### 1.1 Endpoint Standar OpenAI (Wajib 100% Kompatibel dengan LiteLLM & Coding Agents)
+### 1.1 Standard OpenAI Endpoints (must be 100% LiteLLM & coding-agent compatible)
 
-| Method & Path | Fungsi & Detail Kompatibilitas Wajib |
+| Method & Path | Function & required compatibility details |
 |---|---|
-| `GET /v1/models` | Mengembalikan seluruh daftar model yang terdaftar di `config/models.d/*.toml` (baik yang sedang *resident* di VRAM, *sidecar-ready*, maupun *warm-hibernated*), lengkap dengan field ekstensi `x_pascal_residency: "resident_primary" \| "resident_sidecar" \| "warm_ram" \| "cold_disk"`. |
-| `POST /v1/chat/completions` | Mendukung: `stream: true/false` (SSE `data: {...}\n\n` + `data: [DONE]\n\n`), `tools` & `tool_choice` (parsing XML/JSON tool call Qwen3/Qwen4/DeepSeek ke array `tool_calls` standar OpenAI + `finish_reason: "tool_calls"`), `response_format` (`json_object` / grammar), `stream_options.include_usage: true`, serta **`reasoning_effort: "none" \| "low" \| "medium" \| "high"`** dan `thinking_budget_tokens`! |
-| `POST /v1/completions` | Mendukung raw prompt completion dan **FIM (Fill-In-The-Middle)** (`<|fim_prefix|>...<|fim_suffix|>...<|fim_middle|>`) dengan latensi ultra-rendah pada model Sidecar `Qwen2.5-Coder-1.5B` atau `Qwen2.5-Coder-7B`. |
-| `POST /v1/tokenize` & `/v1/detokenize` | Utility hitung token akurat bagi coding agent untuk manajemen context window. |
+| `GET /v1/models` | Returns every model registered in `config/models.d/*.toml` (resident in VRAM, sidecar-ready, or warm-hibernated), with the extension field `x_pascal_residency: "resident_primary" \| "resident_sidecar" \| "warm_ram" \| "cold_disk"`. |
+| `POST /v1/chat/completions` | Supports: `stream: true/false` (SSE `data: {...}\n\n` + `data: [DONE]\n\n`), `tools` & `tool_choice` (parsing Qwen3/Qwen4/DeepSeek XML/JSON tool calls into the standard OpenAI `tool_calls` array + `finish_reason: "tool_calls"`), `response_format` (`json_object` / grammar), `stream_options.include_usage: true`, and **`reasoning_effort: "none" \| "low" \| "medium" \| "high"`** plus `thinking_budget_tokens`! |
+| `POST /v1/completions` | Supports raw prompt completion and **FIM (Fill-In-The-Middle)** (`<|fim_prefix|>...<|fim_suffix|>...<|fim_middle|>`) with ultra-low latency on sidecar models `Qwen2.5-Coder-1.5B` or `Qwen2.5-Coder-7B`. |
+| `POST /v1/tokenize` & `/v1/detokenize` | Accurate token-count utilities for coding-agent context-window management. |
 
-#### Penanganan Khusus Model Thinking (`Qwen4`, `Qwen3.6`, `Inkling`, `DeepSeek-R1`)
-Berdasarkan temuan produksi di CT 102 (di mana token sering habis di fase `<think>` saat `max_tokens` kecil):
-1. Jika klien mengirim `reasoning_effort: "none"`, `pascal-tok` otomatis menyuntikkan blok penutup `<think>\n\n</think>\n` pada prefill template sehingga model langsung menjawab isi utama (`reasoning_content = null`) — krusial untuk panggilan agent/router cepat!
-2. Jika `reasoning_effort` adalah `"low"` / `"medium"`, engine membatasi token di dalam `<think>...</think>` sesuai anggaran (`128` / `512` token), lalu memaksa penutupan `</think>\n` secara bersih agar jawaban akhir tidak pernah terpotong habis di tengah proses berpikir.
-3. Selama fase `<think>`, token dipancarkan ke field `delta.reasoning_content` (kompatibel penuh dengan LiteLLM & Open WebUI), dan setelah `</think>` berpindah ke `delta.content`.
+#### Special handling for thinking models (`Qwen4`, `Qwen3.6`, `Inkling`, `DeepSeek-R1`)
+Based on production findings (tokens often exhausted inside the
+`<think>` phase at small `max_tokens`):
+1. If the client sends `reasoning_effort: "none"`, `pascal-tok` automatically
+   injects a closing block `<think>\n\n</think>\n` at template prefill so the
+   model answers directly (`reasoning_content = null`) — crucial for fast
+   agent/router calls!
+2. If `reasoning_effort` is `"low"` / `"medium"`, the engine caps tokens
+   inside `<think>...</think>` to a budget (`128` / `512` tokens), then forces
+   a clean `</think>\n` close so the final answer is never truncated
+   mid-thought.
+3. During the `<think>` phase, tokens are emitted to the
+   `delta.reasoning_content` field (fully LiteLLM & Open WebUI compatible),
+   and switch to `delta.content` after `</think>`.
 
-### 1.2 Header & Hint Multi-Session untuk Gateway / Coding Agent
-Agar pencocokan sesi multi-turn secepat kilat, `pascal-inferd` mengenali dua cara pelacakan sesi secara bersamaan:
-1. **Otomatis (Zero-Config via Prefix Radix Tree):** Walau klien/LiteLLM tidak mengirim ID sesi sama sekali, hash per-32 token pada array `messages` otomatis menemukan halaman KV + snapshot DeltaNet yang cocok di Tier 0/1/2/3!
-2. **Eksplisit (Opsional via Header `X-Session-Id` atau `user` field):** Jika Corvus Gateway / LiteLLM meneruskan `X-Session-Id` atau `user`, scheduler memberikan afinitas slot dan menahan sesi tersebut lebih lama di Tier 1 Pinned RAM.
+### 1.2 Multi-session headers & hints for gateways / coding agents
+For lightning-fast multi-turn session matching, `pascal-inferd` recognizes
+two session-tracking modes simultaneously:
+1. **Automatic (zero-config via prefix radix tree):** even if the client /
+   LiteLLM sends no session ID at all, a per-32-token hash over the
+   `messages` array automatically finds the matching KV pages + DeltaNet
+   snapshot in Tier 0/1/2/3!
+2. **Explicit (optional via `X-Session-Id` header or `user` field):** if the
+   gateway / LiteLLM forwards `X-Session-Id` or `user`, the scheduler grants
+   slot affinity and holds that session longer in Tier 1 pinned RAM.
 
-### 1.3 Endpoint Manajemen & Observabilitas
+### 1.3 Management & observability endpoints
 
-| Method & Path | Fungsi |
+| Method & Path | Function |
 |---|---|
-| `GET /health` | `200 OK` JSON (`status`, `active_primary_model`, `active_sidecar_model`, `vram_slabs_used`, `active_slots`, `parked_sessions`). Kompatibel dengan `checkEndpoint: /health` milik `llama-swap`. |
-| `GET /metrics` | Format teks **Prometheus** untuk langsung di-scrape oleh container `prometheus` (`:9090`) & ditampilkan di `grafana` (`:3001`) di `/opt/ai-stack/monitoring`! |
-| `POST /v1/vram` | `{"reserve_mib": N}` atau `{"unload": true}` — membebaskan slab VRAM secara instan (`cudaFree`) agar ramah bila dioperasikan berdampingan dengan `llama-swap`. |
-| `GET /v1/sessions` & `DELETE /v1/sessions/{id}` | Inspeksi jumlah sesi di Tier 0 / Tier 1 / Tier 2 / Tier 3, rasio kompresi LZ4 aktual, dan pembersihan manual. |
+| `GET /health` | `200 OK` JSON (`status`, `active_primary_model`, `active_sidecar_model`, `vram_slabs_used`, `active_slots`, `parked_sessions`). Compatible with llama-swap's `checkEndpoint: /health`. |
+| `GET /metrics` | **Prometheus** text format for direct scraping by the `prometheus` container (`:9090`) & display in `grafana` (`:3001`)! |
+| `POST /v1/vram` | `{"reserve_mib": N}` or `{"unload": true}` — instantly frees VRAM slabs (`cudaFree`) to coexist politely with llama-swap. |
+| `GET /v1/sessions` & `DELETE /v1/sessions/{id}` | Inspect session counts in Tier 0 / Tier 1 / Tier 2 / Tier 3, actual LZ4 compression ratio, and manual cleanup. |
 
-#### Metrik Prometheus Wajib (`/metrics`)
+#### Required Prometheus metrics (`/metrics`)
 - `pascal_decode_tokens_per_second{model="..."}` & `pascal_prefill_tokens_per_second{model="..."}`
 - `pascal_vram_slabs_allocated{role="core|expert_cache|paged_kv|sidecar|scratch|free"}`
 - `pascal_moe_expert_cache_hit_ratio{model="..."}` & `pascal_moe_cpu_tail_share{model="..."}`
@@ -49,72 +67,119 @@ Agar pencocokan sesi multi-turn secepat kilat, `pascal-inferd` mengenali dua car
 
 ---
 
-## 2. Desain Token-Quantum Multi-Slot Continuous Batcher (`pascal-sched`)
+## 2. Token-Quantum Multi-Slot Continuous Batcher Design (`pascal-sched`)
 
-Masalah klasik multi-user pada GPU 8 GB: jika seorang coding agent mengirim prompt **16.000 token** lalu meminta output **2.000 token kode**, user chat biasa yang hanya bertanya *"Apa ibu kota Jepang?"* tidak boleh menunggu 90 detik!
+The classic multi-user problem on an 8 GB GPU: if one coding agent sends a
+**16,000-token** prompt and asks for **2,000 tokens** of code, a chat user
+asking only *"What is the capital of Japan?"* must not wait 90 seconds!
 
-`pascal-sched` menyelesaikan ini dengan **3 aturan penjadwalan**:
+`pascal-sched` solves this with **3 scheduling rules**:
 
-### Aturan 1 — Interleaved Chunked Prefill (`prefill_chunk_tokens = 256`)
-- Prompt panjang `16.000 token` (setelah dikurangi prefix cache hit) dipecah menjadi potongan `256 token` (~70–130 ms per chunk di P4000).
-- Setiap selesai **1 chunk prefill**, apabila ada slot decode aktif yang siap menghasilkan token, scheduler menyelipkan **1–2 langkah decode** (`~25–45 ms` per langkah) sebelum melanjutkan chunk prefill berikutnya.
-- **Hasil:** Aliran streaming SSE user yang sedang aktif tetap mulus (~15–25 t/s) tanpa patah-patah (*zero freeze*) walau ada coding agent masuk membawa konteks besar!
+### Rule 1 — Interleaved Chunked Prefill (`prefill_chunk_tokens = 256`)
+- A long `16,000-token` prompt (after prefix-cache hits are subtracted) is
+  split into `256-token` chunks (~70–130 ms per chunk on a P4000).
+- After each **prefill chunk**, if an active decode slot is ready to produce
+  a token, the scheduler interleaves **1–2 decode steps** (`~25–45 ms` per
+  step) before continuing to the next prefill chunk.
+- **Result:** the streaming SSE flow of an active user stays smooth
+  (~15–25 tok/s) with zero freezes, even while a coding agent arrives
+  carrying a large context!
 
-### Aturan 2 — Active Decode Cap Berdasarkan Arsitektur (`max_active_decode`)
-Mengapa MoE tidak boleh dipaksa menjalankan 16 slot decode serentak sekaligus dalam 1 kernel step di P4000?
-- Pada model **Dense (`4B–7B`)**, 4–6 user dalam satu step membaca matriks bobot yang 100% sama.
-- Pada model **MoE (`35B-A3B`, mis. 256 expert total, top-8/token)**:
-  - 1 user menyentuh `8` expert unik per layer.
-  - 2 user menyentuh `~13–15` expert unik per layer (**masih di zona manis cache hit 80%+ & throughput total naik ~1,4–1,6x**!).
-  - 12 user serentak akan menyentuh `~70+` expert unik per layer → cache hit hancur dan bus PCIe banjir!
-- Oleh karena itu, `pascal-sched` membatasi **slot decode yang aktif bersamaan dalam 1 siklus mikro (`max_active_decode`)**:
-  - **MoE 30B–35B:** `max_active_decode = 2` (opsional `3` pada `Qwen3-Coder-30B` / `LFM2.5-24B`).
-  - **Dense Sidecar `<= 3B`:** `max_active_decode = 4`.
-  - **Dense `4B–7B` (Mode B):** `max_active_decode = 4`; **Dense `9B`:** `max_active_decode = 2`.
+### Rule 2 — Architecture-Based Active Decode Cap (`max_active_decode`)
+Why must an MoE not run 16 decode slots simultaneously in one kernel step
+on a P4000?
+- On a **Dense (`4B–7B`)** model, 4–6 users in one step read the exact same
+  weight matrix.
+- On an **MoE (`35B-A3B`, e.g. 256 experts total, top-8/token)**:
+  - 1 user touches `8` unique experts per layer.
+  - 2 users touch `~13–15` unique experts per layer (**still in the sweet
+    spot: 80%+ cache hit & ~1.4–1.6× total throughput**!).
+  - 12 simultaneous users touch `~70+` unique experts per layer → cache
+    hit collapses and the PCIe bus floods!
+- Therefore `pascal-sched` caps **simultaneously active decode slots in
+  one micro-cycle (`max_active_decode`)**:
+  - **MoE 30B–35B:** `max_active_decode = 2` (optionally `3` on
+    `Qwen3-Coder-30B` / `LFM2.5-24B`).
+  - **Dense sidecar `<= 3B`:** `max_active_decode = 4`.
+  - **Dense `4B–7B` (Mode B):** `max_active_decode = 4`; **Dense `9B`:**
+    `max_active_decode = 2`.
 
-### Aturan 3 — Fair Token-Quantum Time-Slicing (`decode_quantum = 48 tokens`)
-Ketika terdapat **8 user aktif** pada `Qwen4-35B` sementara `max_active_decode = 2`:
-1. Slot 0 dan Slot 1 men-decode bersama selama `48 token` (~1,3–1,8 detik).
-2. Jika ada Sesi C dan D yang menunggu giliran di Tier 1 (Pinned RAM):
-   - Sesi di Slot 0 yang baru menghasilkan 48 token **di-pause sementara** (halaman KV-nya disalin async ke Tier 1 Pinned RAM dalam `~8–15 ms`),
-   - Halaman KV Sesi C disalin dari Tier 1 ke slab VRAM (`~8–15 ms`) dan langsung menghasilkan `48 token` berikutnya!
-   - *Pengecualian Cerdas (Tail Finish):* Jika sebuah sesi terdeteksi hampir selesai (misal sisa `max_tokens <= 24` atau chat pendek), jangan di-preempt di tengah jalan.
-3. **Pengalaman User:** Semua 8 user melihat teks mengalir secara adil dan responsif (chat pendek 40 token langsung selesai dalam `< 2 detik` tanpa pernah terblokir oleh tugas 2.000 token coding agent!).
+### Rule 3 — Fair Token-Quantum Time-Slicing (`decode_quantum = 48 tokens`)
+When **8 users are active** on `Qwen4-35B` while `max_active_decode = 2`:
+1. Slot 0 and Slot 1 decode together for `48 tokens` (~1.3–1.8 seconds).
+2. If Sessions C and D wait in Tier 1 (pinned RAM):
+   - The Slot-0 session that just produced 48 tokens is **temporarily
+     paused** (its KV pages are copied asynchronously to Tier 1 pinned
+     RAM in `~8–15 ms`),
+   - Session C's KV pages are copied from Tier 1 into a VRAM slab
+     (`~8–15 ms`) and immediately produce the next `48 tokens`!
+   - *Smart exception (tail finish):* if a session is nearly done (e.g.
+     remaining `max_tokens <= 24` or a short chat), don't preempt it mid-flight.
+3. **User experience:** all 8 users see text flowing fairly and responsively
+   (a short 40-token chat finishes in `< 2 seconds` without ever being
+   blocked by a 2,000-token coding-agent task!).
 
 ---
 
-## 3. Strategi Integrasi dengan Stack Produksi (`LiteLLM`, `llama-swap`, `Corvus`)
+## 3. Integration strategy with the production stack (`LiteLLM`, `llama-swap`, `Corvus`)
 
-Tersedia **dua tahap integrasi mulus** tanpa downtime:
+Two seamless integration stages with zero downtime:
 
-### Tahap 1 — Co-Existence di Bawah `llama-swap` (Risiko Nol, Rollback Instan)
-`pascal-infer` dijalankan sebagai container `pascal-infer` di jaringan Docker `ai-net` CT 102, didaftarkan ke `/opt/ai-stack/llama-swap/config.yaml` menggunakan pola `proxy` + `POST /v1/vram` (atau `cmd: docker start --attach pascal-infer`), sehingga model-model yang belum di-porting (misal VL vision `mmproj` tertentu) tetap bisa jatuh ke `llama-server` lama sementara semua model utama Chat & Coding dilayani `pascal-infer`!
+### Stage 1 — Co-existence under `llama-swap` (zero risk, instant rollback)
+`pascal-infer` runs as a `pascal-infer` container on the host's Docker
+`ai-net` network, registered in the router config using the `proxy` +
+`POST /v1/vram` pattern (or `cmd: docker start --attach pascal-infer`), so
+models not yet ported (e.g. certain VL vision `mmproj`) keep falling back
+to the old `llama-server` while all main Chat & Coding models are served
+by `pascal-infer`!
 
-### Tahap 2 — Direct Multi-Model Upstream untuk `LiteLLM` (`:4000`) & `Corvus Gateway`
-Begitu seluruh keluarga model utama sudah tervalidasi di `pascal-infer`:
-- `LiteLLM` mengarahkan grup model MoE utama (`Qwen4-35B-A3B`, `Qwen3.6-35B-A3B`, `Qwen3-Coder-30B`, `LFM2.5-24B`) **DAN** model Dense (`Qwen2.5-Coder-1.5B`, `LFM3`, `Qwen2.5-Coder-7B`, `Qwen3.5-4B`) langsung ke **`http://pascal-infer:8080/v1`**.
-- Saat `LiteLLM` mengirim request `Qwen2.5-Coder-1.5B` (FIM) di sela-sela request `Qwen4-35B-A3B` (Chat/Agent), `llama-swap` tidak lagi mematikan engine! `pascal-infer` otomatis mengaktifkan **Mode A (Co-Resident Sidecar)** dalam `< 0,5 detik` dan menjalankan keduanya bersamaan!
+### Stage 2 — Direct multi-model upstream for `LiteLLM` (`:4000`) & `Corvus Gateway`
+Once the whole main model family is validated on `pascal-infer`:
+- `LiteLLM` routes the main MoE group (`Qwen4-35B-A3B`, `Qwen3.6-35B-A3B`,
+  `Qwen3-Coder-30B`, `LFM2.5-24B`) **AND** dense models
+  (`Qwen2.5-Coder-1.5B`, `LFM3`, `Qwen2.5-Coder-7B`, `Qwen3.5-4B`) directly
+  to **`http://pascal-infer:8080/v1`**.
+- When `LiteLLM` sends a `Qwen2.5-Coder-1.5B` (FIM) request between
+  `Qwen4-35B-A3B` (Chat/Agent) requests, the router no longer kills the
+  engine! `pascal-infer` automatically activates **Mode A (Co-Resident
+  Sidecar)** in `< 0.5 seconds` and runs both concurrently!
 
 ---
 
-## 4. Konfigurasi & Tuning Sistem: Host PVE vs CT 102
+## 4. System configuration & tuning: PVE host vs container
 
- Sesuai temuan di `TUNING-SETUP-2026-12-19.md`, CT 102 adalah **unprivileged LXC** sehingga pemisahan tugas konfigurasi antara **Host PVE** dan **CT 102** harus tegas:
+Per `TUNING-SETUP-2026-12-19.md` findings, the container is an
+**unprivileged LXC**, so configuration duties must be split sharply
+between the **PVE host** and the **container**:
 
-### 4.1 Yang Sudah Aktif di CT 102 (Terverifikasi)
-- `lxc.prlimit.memlock: unlimited` sudah tertulis di `/etc/pve/lxc/102.conf` → `ulimit -l` = `unlimited` di CT 102 maupun container Docker dengan `--ulimit memlock=-1:-1`.
-- Persistence Mode GPU (`Persistence-M: On`) & Power Limit `105W` sudah aktif pada Quadro P4000.
+### 4.1 Already active in the container (verified)
+- `lxc.prlimit.memlock: unlimited` is written in the LXC config →
+  `ulimit -l` = `unlimited` in the container and in Docker containers
+  with `--ulimit memlock=-1:-1`.
+- GPU Persistence Mode (`Persistence-M: On`) & Power Limit `105W` are
+  active on the Quadro P4000.
 
-### 4.2 Tuning Opsional yang Direkomendasikan di **Host PVE (`pve`)** (`deploy/pve-host-tuning.sh`)
-Skrip ini **tidak dijalankan dari dalam CT 102**, melainkan oleh admin di root **Host PVE** bila ingin memaksimalkan performa CPU tail & Zram host:
-1. **Naikkan Alokasi Core CT 102 dari 4 ke 6 Core (`i5-8400T` punya 6 core fisik):**
+### 4.2 Optional tuning recommended on the **PVE host** (`deploy/pve-host-tuning.sh`)
+This script is **not** run from inside the container, but by an admin on
+the **PVE host root** to maximize CPU-tail and host Zram performance:
+1. **Raise the container's core allocation from 4 to 6 cores (the host CPU
+   has 6 physical cores):**
    ```bash
-   # Dijalankan di Host PVE (tanpa perlu reboot CT 102!):
+   # Run on the PVE host (no container reboot needed!):
    pct set 102 -cores 6
    ```
-   *Dampak:* Memberi +50% tenaga komputasi AVX2 pada *MoE cold-expert tail* dan kompresi paralel LZ4!
-2. **Optimasi Zram & VM Sysctl di Host PVE:**
-   - Pastikan algoritma `/dev/zram0` memakai `lz4` atau `zstd` (saat ini `7,7 GiB` prio `100` sudah aktif di atas LVM swap `8 GiB` prio `-1`).
-   - Set `sysctl -w vm.swappiness=15` (agar kernel host tidak men-swap halaman anonim engine secara prematur selama RAM fisik `30 GiB` masih cukup, namun tetap memakai `zram0` prio 100 lebih dulu sebelum menyentuh `pve-swap` NVMe).
-   - Set `sysctl -w vm.page-cluster=0` (penting untuk Zram: membaca 1 halaman `4 KiB` per fault tanpa readahead 8 halaman yang sia-sia di RAM terkompresi).
-   - Buat service systemd kecil di Host PVE (`nvidia-p4000-pl.service`) agar `nvidia-smi -pm 1 && nvidia-smi -pl 105` persisten saat host PVE reboot.
+   *Impact:* +50% AVX2 compute for the *MoE cold-expert tail* and parallel
+   LZ4 compression!
+2. **Zram & VM sysctl optimization on the PVE host:**
+   - Ensure `/dev/zram0` uses `lz4` or `zstd` (currently `7.7 GiB` prio
+     `100` active above LVM swap `8 GiB` prio `-1`).
+   - Set `sysctl -w vm.swappiness=15` (so the host kernel doesn't swap out
+     engine anonymous pages prematurely while 30 GiB physical RAM still
+     suffices, yet still prefers `zram0` prio 100 before touching NVMe
+     `pve-swap`).
+   - Set `sysctl -w vm.page-cluster=0` (important for Zram: read one
+     `4 KiB` page per fault without wasteful 8-page readahead in
+     compressed RAM).
+   - Create a small systemd service on the PVE host
+     (`nvidia-p4000-pl.service`) so `nvidia-smi -pm 1 && nvidia-smi -pl 105`
+     persists across host PVE reboots.

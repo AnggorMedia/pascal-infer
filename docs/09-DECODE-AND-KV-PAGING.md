@@ -1,108 +1,109 @@
-> **Historical design document (December 2025, Indonesian body).** Predates the production architecture in docs/10-12; retained for provenance. Current documentation: README.md and docs/10-12.
+# 09 — Decode, 32-token KV paging, and tok/s baseline (T3.3 + T3.4)
 
-# 09 — Decode, KV paging 32 token, dan baseline t/s (T3.3 + T3.4)
+This document records what the `pascal-models` decode path actually runs,
+its correctness bounds, and the baseline numbers measured on the host.
 
-Dokumen ini mencatat apa yang benar-benar dijalankan oleh jalur decode
-`pascal-models`, batas kebenarannya, dan angka baseline yang terukur di CT 102.
+## 1. KV cache fix: from one slot to per-layer
 
-## 1. Perbaikan KV cache: dari satu slot menjadi per layer
-
-`crates/pascal-models/src/dense.rs` (T3.1) menulis KV dengan
+`crates/pascal-models/src/dense.rs` (T3.1) wrote KV with
 
 ```rust
 let dst = (head * kv.kv_cap + start + t) * hd;
 ```
 
-tanpa komponen layer, sementara `KvCache::new` mengalokasi hanya
-`n_kv_heads * kv_cap * head_dim`. Akibatnya setiap layer menimpa slot yang sama,
-dan `forward()` hanya benar bila dipanggil **sekali** untuk seluruh prefix
-(`start == 0`). Decode inkremental (1 token per langkah, `start = past`) akan
-membaca KV milik layer lain dan menghasilkan teks yang menyimpang dari greedy
-referensi.
+without a layer component, while `KvCache::new` allocated only
+`n_kv_heads * kv_cap * head_dim`. As a result every layer overwrote the
+same slot, and `forward()` was only correct when called **once** for the
+whole prefix (`start == 0`). Incremental decode (1 token per step,
+`start = past`) would read KV belonging to other layers and produce text
+diverging from the greedy reference.
 
-Perbaikan (disetujui sebagai bagian T3.3):
+Fix (approved as part of T3.3):
 
 1. `KvCache::new`: `n = cfg.n_layers * cfg.n_kv_heads * kv_cap * cfg.head_dim`.
-2. Offset tulis: `dst = ((l * cfg.n_kv_heads + head) * kv.kv_cap + start + t) * hd`.
-3. Atensi membaca slice layer: `&kv.k[layer_base..]` dengan
+2. Write offset: `dst = ((l * cfg.n_kv_heads + head) * kv.kv_cap + start + t) * hd`.
+3. Attention reads the layer slice: `&kv.k[layer_base..]` with
    `layer_base = l * cfg.n_kv_heads * kv.kv_cap * hd`.
 
-Biaya memori: 1.5B (28 layer, 2 KV head, head_dim 128) pada 256 posisi =
-28 × 2 × 256 × 128 × 4 B × 2 (K dan V) ≈ **15 MiB**; 7B (28 layer, 4 KV head,
-head_dim 128) ≈ **29 MiB** pada 256 posisi. Tidak ada perubahan API.
+Memory cost: 1.5B (28 layers, 2 KV heads, head_dim 128) at 256 positions =
+28 × 2 × 256 × 128 × 4 B × 2 (K and V) ≈ **15 MiB**; 7B (28 layers,
+4 KV heads, head_dim 128) ≈ **29 MiB** at 256 positions. No API change.
 
-## 2. `kv_page.rs` — arena KV berpaging 32 token
+## 2. `kv_page.rs` — 32-token paged KV arena
 
 ```
 PAGE_TOKENS = 32
 ```
 
-Satu halaman fisik menyimpan `PAGE_TOKENS` posisi untuk **semua** layer dan
-**semua** KV head:
+One physical page holds `PAGE_TOKENS` positions for **all** layers and
+**all** KV heads:
 
 ```
 k[page][layer][row][kv_dim]
 ```
 
-Layout ini dipilih supaya alamat `(layer, halaman)` tetap satu blok
-bersambung, sehingga nanti bisa dipetakan langsung ke
-`pascal_mem::VmmArena` (`ArenaRole::Kv`) sebagai satu `map_chunk` per halaman —
-tanpa mengubah aritmetika indeks di jalur komputasi.
+This layout keeps `(layer, page)` addresses as one contiguous block, so
+they can later map directly onto `pascal_mem::VmmArena`
+(`ArenaRole::Kv`) as one `map_chunk` per page — without changing index
+arithmetic on the compute path.
 
-Setiap sesi punya *page table* logis → fisik (`SesiKv::pages`). Halaman
-dialokasikan *lazy* saat token pertama sebuah halaman ditulis, jadi sesi pendek
-tidak memakan halaman penuh. `close_session` mengembalikan halaman ke daftar
-bebas; `stats().halaman_terpakai` menghitung halaman yang benar-benar dipakai.
+Each session has a logical → physical *page table* (`SesiKv::pages`).
+Pages are allocated *lazily* when the first token of a page is written,
+so short sessions don't consume full pages. `close_session` returns
+pages to the free list; `stats().halaman_terpakai` counts actually-used
+pages.
 
-`Penyimpanan::Vram` sengaja **ditolak** dengan pesan jelas: `pascal-models`
-belum bergantung pada `pascal-mem`, jadi memetakan arena VRAM dari crate ini
-akan menipu. Jalur GPU (worker lain) yang akan memakai `Penyimpanan::Vram`
-setelah `pascal-mem` masuk sebagai dependensi.
+`Penyimpanan::Vram` is deliberately **rejected** with a clear message:
+`pascal-models` does not yet depend on `pascal-mem`, so mapping a VRAM
+arena from this crate would be deceptive. The GPU path (another worker)
+will use `Penyimpanan::Vram` once `pascal-mem` is a dependency.
 
 ## 3. `decode.rs` — decode loop
 
 `Decoder::generate(sesi, prompt, maks_token, suhu, seed)`:
 
-1. prefill: satu `forward(prompt, slot, 0, false)`;
-2. untuk setiap token berikutnya: `sample` (`argmax` bila `suhu == 0.0`,
-   sampling kumulatif xorshift64* deterministik bila `suhu > 0`) lalu
-   `forward(&[token_baru], slot, past, false)` — **inkremental**, satu token
-   per langkah, membaca KV seluruh layer dari slot;
-3. setiap posisi yang selesai dihitung dicatat ke `PagedKv` (semua layer).
+1. prefill: one `forward(prompt, slot, 0, false)`;
+2. for each next token: `sample` (`argmax` when `suhu == 0.0`,
+   deterministic cumulative xorshift64* sampling when `suhu > 0`) then
+   `forward(&[token_baru], slot, past, false)` — **incremental**, one token
+   per step, reading KV for all layers from the slot;
+3. every computed position is recorded into `PagedKv` (all layers).
 
-Sesi harus kosong (`past_len == 0`) karena `SesiKv` hanya menyimpan page table,
-bukan riwayat token. Permintaan decode lanjutan pada sesi berisi ditolak dengan
-pesan jelas alih-alih diam-diam menghasilkan KV tak konsisten.
+The session must be empty (`past_len == 0`) because `SesiKv` stores only
+the page table, not token history. A continued-decode request on a
+non-empty session is rejected with a clear message instead of silently
+producing inconsistent KV.
 
-### Keterbatasan yang jujur
+### Honest limitations
 
-- `PagedKv` saat ini adalah **bayangan** KV: sumber komputasi tetap slot
-  `KvCache` (f32 kontigu). Arena paging menyediakan alamat per
-  `(layer, halaman)` yang akan dipakai jalur GPU; ia bukan pengganti slot
-  komputasi pada jalur CPU.
-- Biaya decode tinggi karena `forward` **mendequant ulang setiap tensor pada
-  setiap panggilan**. Ini sumber utama 0,2 t/s pada 7B, bukan atensi.
+- `PagedKv` is currently a **shadow** of KV: the compute source remains
+  the `KvCache` slot (contiguous f32). The paging arena provides
+  per-`(layer, page)` addresses the GPU path will use; it is not a
+  replacement compute slot on the CPU path.
+- Decode cost is high because `forward` **re-dequantizes every tensor on
+  every call**. This is the main source of 0.2 tok/s on 7B, not attention.
 
-## 4. Baseline terukur (CPU f32, `--release`)
+## 4. Measured baseline (CPU f32, `--release`)
 
-Jalankan `bench/bench_tps.sh` (3 ulangan, median). Angka lengkap ada di
-`bench/RESULTS.md` bagian "Fase 3 — Decode, KV paging, dan t/s" dan
+Run `bench/bench_tps.sh` (3 repetitions, median). Full numbers are in
+`bench/RESULTS.md` section "Phase 3 — Decode, KV paging, and tok/s" and
 `bench/tps.json`.
 
-Ringkas: prefill puluhan t/s untuk 1,5B dan satuan t/s untuk 7B; decode
-**0,2–1 t/s**. Ini baseline CPU murni. Target ≥ 20 t/s bukan target jalur ini:
-jalur GPU (kernel dp4a/Q8_0) + MoE adalah prasyaratnya.
+In brief: prefill reaches tens of tok/s for 1.5B and single-digit tok/s
+for 7B; decode **0.2–1 tok/s**. This is a pure-CPU baseline. The ≥20 tok/s
+target is not a target of this path: the GPU path (dp4a/Q8_0 kernels) +
+MoE is its prerequisite.
 
-## 5. Reproduksi
+## 5. Reproduction
 
 ```bash
-# 1) uji paging murni (cepat)
+# 1) pure paging test (fast)
 cargo test -p pascal-models --test decode_kv
 
-# 2) DoD determinisme 128 token (butuh GGUF 1,5B, belasan menit CPU)
+# 2) 128-token determinism DoD (needs a 1.5B GGUF, ~a dozen CPU minutes)
 cargo test -p pascal-models --release --test decode_kv -- --ignored --nocapture
 
-# 3) bench t/s
-bench/bench_tps.sh                     # 1.5B + 7B, 3 ulangan
+# 3) tok/s bench
+bench/bench_tps.sh                     # 1.5B + 7B, 3 repetitions
 bench/bench_tps.sh --model 1.5b --tokens 32 --ulang 3
 ```

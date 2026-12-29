@@ -1,163 +1,168 @@
-# Deploy `pascal-inferd` di CT 102 (T8.3)
+# Deploying `pascal-inferd` (T8.3)
 
-Unit systemd untuk server OpenAI-compatible `pascal-inferd` pada port staging
-**127.0.0.1:18100**. Dokumen ini adalah satu-satunya jalur instalasi resmi;
-jangan commit berkas `.env`/`models.json` yang berisi nilai nyata.
+systemd unit for the OpenAI-compatible `pascal-inferd` server on the
+staging port **127.0.0.1:18100**. This document is the only official
+installation path; never commit `.env`/`models.json` files containing
+real values.
 
-## Prasyarat
+## Prerequisites
 
-- Kernel CUDA sudah ter-build dengan CUDA 12.4 untuk `sm_61`
-  (`cmake --build kernels/build`) dan binary rilis ada di
-  `target/release/pascal-inferd`. Tanpa binary, unit gagal start dengan
-  pesan jelas di jurnal — build dulu, bukan masalah unit.
-- `LD_LIBRARY_PATH` wajib menyertakan `/usr/lib/x86_64-linux-gnu` dan
-  **tidak boleh** menyertakan stub lama
-  `/usr/lib/x86_64-linux-gnu/nvidia/current` (Jebakan #1 di `AGENTS.md`:
-  stub 550 dari Debian vs driver host 580). Unit ini sudah menyetelnya;
-  jangan menimpa dari shell.
-- GPU bebas: server memuat model default ke VRAM (pagar 7.408 MiB).
-  Sebelum start, pastikan `nvidia-smi` menunjukkan ~0 MiB atau kosongkan
-  model idle llama-swap secara sopan: `curl -X POST http://127.0.0.1:8080/unload`.
+- CUDA kernels already built with CUDA 12.4 for `sm_61`
+  (`cmake --build kernels/build`) and a release binary at
+  `target/release/pascal-inferd`. Without the binary the unit fails to
+  start with a clear journal message — build first, it is not a unit problem.
+- `LD_LIBRARY_PATH` **must** include `/usr/lib/x86_64-linux-gnu` and
+  **must not** include the old stub at
+  `/usr/lib/x86_64-linux-gnu/nvidia/current` (Trap #1 in `AGENTS.md`:
+  Debian 550 stub vs host driver 580). The unit already sets this;
+  don't override it from your shell.
+- Free GPU: the server loads the default model into VRAM (7408 MiB fence).
+  Before starting, make sure `nvidia-smi` shows ~0 MiB or politely unload
+  idle incumbent models: `curl -X POST http://127.0.0.1:8080/api/models/unload`.
 
-## Instalasi
+## Installation
 
 ```bash
 cd /opt/ai-stack/pascal-infer
-cp ops/env.example ops/pascal-inferd.env      # lalu isi PASCAL_INFERD_API_KEY
-cp ops/models.example.json ops/models.json    # sesuaikan path/ctx/slots
+cp ops/env.example ops/pascal-inferd.env      # then fill in PASCAL_INFERD_API_KEY
+cp ops/models.example.json ops/models.json    # adjust paths/ctx/slots
 install -m 644 ops/systemd/pascal-inferd.service /etc/systemd/system/
 systemctl daemon-reload
 
-# Uji start sesaat (disarankan sebelum enable permanen):
+# Brief trial start (recommended before permanent enable):
 systemctl start pascal-inferd
 curl -s http://127.0.0.1:18100/healthz
-systemctl stop pascal-inferd   # VRAM harus kembali ~0 MiB
+systemctl stop pascal-inferd   # VRAM must return to ~0 MiB
 
-# Aktifkan permanen HANYA bila memang mengambil alih GPU dari llama-swap:
+# Enable permanently ONLY when actually taking over the GPU from the incumbent:
 systemctl enable --now pascal-inferd
 ```
 
-## Operasional
+## Operations
 
-| Perintah | Fungsi |
+| Command | Function |
 |---|---|
-| `systemctl status pascal-inferd` | Status + PID utama |
-| `journalctl -u pascal-inferd -f` | Log server (termasuk alasan penolakan anti-thrash) |
-| `curl -s http://127.0.0.1:18100/healthz` | Kesehatan + jumlah model ter-load |
-| `curl -s http://127.0.0.1:18100/metrics` | Metrik Prometheus (tps, antrean, KV, VRAM, hit-rate expert) |
-| `systemctl restart pascal-inferd` | Restart manual (model dimuat ulang; sesi cara lama hilang) |
-| `POST /admin/unload {"model":"<id>"}` | Bebaskan VRAM satu model tanpa mematikan server |
+| `systemctl status pascal-inferd` | Status + main PID |
+| `journalctl -u pascal-inferd -f` | Server log (including anti-thrash rejection reasons) |
+| `curl -s http://127.0.0.1:18100/healthz` | Health + number of loaded models |
+| `curl -s http://127.0.0.1:18100/metrics` | Prometheus metrics (tps, queue, KV, VRAM, expert hit-rate) |
+| `systemctl restart pascal-inferd` | Manual restart (models reload; legacy sessions lost) |
+| `POST /admin/unload {"model":"<id>"}` | Free one model's VRAM without stopping the server |
 
-Restart otomatis (`Restart=always`) berlaku untuk crash proses — terbukti
-pada uji chaos (kill -9 → pulih). Request yang sedang berjalan saat restart
-hilang; namun sesi persisten `session_id` yang sudah selesai tersimpan di
-disk (`PASCAL_SESSIONS_DIR`) dan dapat dilanjutkan setelah server hidup lagi.
+Automatic restart (`Restart=always`) covers process crashes — proven in
+chaos tests (kill -9 → recovery). In-flight requests are lost on restart;
+finished persistent `session_id` sessions live on disk
+(`PASCAL_SESSIONS_DIR`) and can resume once the server is back.
 
 ## Rollback
 
 ```bash
-systemctl disable --now pascal-inferd   # berhenti + tidak start saat boot
-# llama-swap akan memuat ulang modelnya pada request produksi berikutnya.
+systemctl disable --now pascal-inferd   # stop + don't start at boot
+# The incumbent router auto-loads its model on the next production request.
 ```
 
-## Variabel lingkungan (di `ops/pascal-inferd.env`)
+## Environment variables (in `ops/pascal-inferd.env`)
 
-| Nama | Default | Fungsi |
+| Name | Default | Function |
 |---|---|---|
-| `PASCAL_INFERD_API_KEY` | kosong (tanpa auth) | Kunci Bearer untuk semua endpoint kecuali `/healthz` dan `/metrics` |
-| `PASCAL_INFERD_MAX_INFLIGHT` | 4× slot maks (min 8) | Batas request konkuren yang diadmit; lebihnya 429 |
-| `PASCAL_MIN_DWELL_MS` | 2500 | Jeda minimum antar-switch model (anti-thrash, T7.3) |
-| `PASCAL_SESSIONS_DIR` | `./pascal-sessions` (relatif WorkingDirectory) | Direktori berkas sesi persisten `session_id` (`<id>.json` + `<id>.pskp`) |
-| `PASCAL_ENABLE_CPU_TAIL` | kosong (CPU tail dimatikan di server) | Set `1` untuk mengizinkan jalur CPU tail expert non-cache (default off agar output greedy deterministik/independen cache) |
-| `PASCAL_PREFIX_CACHE_MB` | 256 | Anggaran host-RAM cache prefix KV otomatis (LRU); `0` mematikan |
-| `PASCAL_PREFIX_CACHE_MIN_TOKENS` | 8 | Panjang prefix token minimum agar snapshot disimpan/dicocokkan |
-| `PASCAL_SIDECAR_PRELOAD` | ON (kosong) | Mode A: preload 1 sidecar dense saat startup agar request pertama <1 dtk; `0` = attach dingin |
+| `PASCAL_INFERD_API_KEY` | empty (no auth) | Bearer key for all endpoints except `/healthz` and `/metrics` |
+| `PASCAL_INFERD_MAX_INFLIGHT` | 4× max slots (min 8) | Cap on admitted concurrent requests; excess gets 429 |
+| `PASCAL_MIN_DWELL_MS` | 2500 | Minimum gap between model switches (anti-thrash, T7.3) |
+| `PASCAL_SESSIONS_DIR` | `./pascal-sessions` (relative to WorkingDirectory) | Directory for persistent `session_id` files (`<id>.json` + `<id>.pskp`) |
+| `PASCAL_ENABLE_CPU_TAIL` | empty (CPU tail off in server) | Set `1` to allow the non-cached expert CPU-tail path (default off so greedy output is deterministic/cache-independent) |
+| `PASCAL_PREFIX_CACHE_MB` | 256 | Host-RAM budget for the automatic KV prefix cache (LRU); `0` disables |
+| `PASCAL_PREFIX_CACHE_MIN_TOKENS` | 8 | Minimum prompt prefix length for a snapshot to be stored/matched |
+| `PASCAL_SIDECAR_PRELOAD` | ON (empty) | Mode A: preload 1 dense sidecar at startup so the first request is <1 s; `0` = cold attach |
 
-## Sesi persisten (`session_id`)
+## Persistent sessions (`session_id`)
 
-`POST /v1/chat/completions` dan `POST /v1/completions` menerima field
-tambahan opsional `session_id` (1–128 karakter `A-Z a-z 0-9 _ -`).
+`POST /v1/chat/completions` and `POST /v1/completions` accept an optional
+extra field `session_id` (1–128 chars `A-Z a-z 0-9 _ -`).
 
-- Klien tetap mengirim riwayat penuh (`messages` ChatML atau array token
-  `prompt`). Bila token prompt yang baru dimulai dengan token yang sudah
-  diproses sesi tersimpan, server me-restore state KV/SSM/PLE dan hanya
-  memproses token delta (posisi lanjut), sehingga output greedy identik
-  dengan request tanpa sesi. Bila tidak cocok, sesi dimulai baru (prompt
-  penuh) dan menimpa berkas sesi.
-- Sesi bertahan lintas restart server selama `PASCAL_SESSIONS_DIR` sama.
-- Dua request bersamaan dengan `session_id` yang sama: yang kedua ditolak
-  `409` + `Retry-After: 1`. `session_id` tidak valid ditolak `400`.
-- Berkas rusak/terpotong otomatis jatuh ke sesi baru (bukan error fatal).
-- Blob PSKP2 menyimpan halaman KV yang terpakai (ceil(token/32) halaman
-  per layer atensi) + state SSM/PLE penuh; untuk Qwen4 ctx512 ±66 MB per
-  sesi (didominasi state SSM berulang), bertambah dengan ctx/panjang
-  konteks. Sediakan ruang disk dan pertimbangkan pembersihan berkas lama.
-  Request streaming (`stream: true`) didukung; jika klien putus di tengah
-  generasi, state sesi tidak diperbarui.
+- Clients still send the full history (`messages` ChatML or token-array
+  `prompt`). When the new prompt tokens start with tokens the stored
+  session already processed, the server restores KV/SSM/PLE state and
+  processes only the delta (continued position), so greedy output is
+  identical to a session-less request. On mismatch the session starts
+  fresh and overwrites the session file.
+- Sessions survive server restarts as long as `PASCAL_SESSIONS_DIR` is the same.
+- Two concurrent requests with the same `session_id`: the second is
+  rejected `409` + `Retry-After: 1`. Invalid `session_id` → `400`.
+- Corrupt/truncated files automatically fall back to a fresh session (not fatal).
+- The PSKP2 blob stores used KV pages (ceil(token/32) pages per attention
+  layer) + full SSM/PLE state; for Qwen4 ctx512 ±66 MB per session
+  (dominated by repeated SSM state), growing with ctx/context length.
+  Provide disk space and consider pruning old files. Streaming requests
+  (`stream: true`) are supported; if the client disconnects mid-generation,
+  session state is not updated.
 
-## Prefix cache otomatis (tanpa `session_id`)
+## Automatic prefix cache (without `session_id`)
 
-Server menyimpan snapshot KV dari request yang selesai normal ke cache
-host-RAM beranggaran (`PASCAL_PREFIX_CACHE_MB`, default 256 MB, LRU).
-Request berikut yang token prompt-nya berawalan snapshot tersebut (mis.
-chat multi-turn yang mengirim ulang riwayat, atau system prompt bersama)
-otomatis me-restore KV dan hanya memproses token delta; output greedy
-identik dengan request fresh. Cache tidak dipakai untuk request yang
-membawa `session_id` (jalur sesi persisten disk) dan tidak menambah VRAM.
-Metrik: `pascal_prefix_cache_entries`, `pascal_prefix_cache_bytes`,
+The server stores KV snapshots of normally-finished requests in a
+budgeted host-RAM cache (`PASCAL_PREFIX_CACHE_MB`, default 256 MB, LRU).
+A following request whose prompt starts with a stored snapshot (e.g.
+multi-turn chat resending history, or a shared system prompt)
+automatically restores KV and processes only the delta; greedy output is
+identical to a fresh request. The cache is not used for requests carrying
+`session_id` (disk-persistent session path) and adds no VRAM.
+Metrics: `pascal_prefix_cache_entries`, `pascal_prefix_cache_bytes`,
 `pascal_prefix_cache_hits_total`, `pascal_prefix_cache_misses_total`,
-`pascal_prefix_cache_stores_total` (juga fields `prefix_cache_*` di
-`/v1/stats`). Catatan: blob yang besar (±66 MB Qwen4) berarti anggaran
-256 MB menampung ~3 snapshot; naikkan/turunkan sesuai RAM dan kebutuhan.
+`pascal_prefix_cache_stores_total` (also `prefix_cache_*` fields in
+`/v1/stats`). Note: large blobs (±66 MB Qwen4) mean the 256 MB budget
+holds ~3 snapshots; tune to your RAM and needs.
 
 ## `response_format` (json_object & json_schema)
 
-`response_format: {"type":"json_object"}` menyuntik instruksi JSON-only dan
-mengekstrak JSON pertama yang valid. `{"type":"json_schema","json_schema":
-{"name":"...","schema":{...}}}` juga menyuntik skema (compact) ke prompt dan
-**menegakkan** keluaran: respons non-stream divalidasi terhadap subset JSON
-Schema (type/required/properties/additionalProperties/items/enum/minimum/
-maximum/minLength/maxLength/minItems/maxItems); pelanggaran menghasilkan
-respons error terstruktur berisi `schema_violations` (bukan JSON salah).
+`response_format: {"type":"json_object"}` injects a JSON-only instruction
+and extracts the first valid JSON. `{"type":"json_schema","json_schema":
+{"name":"...","schema":{...}}}` also injects the (compact) schema into
+the prompt and **enforces** the output: non-streaming responses are
+validated against the JSON Schema subset (type/required/properties/
+additionalProperties/items/enum/minimum/maximum/minLength/maxLength/
+minItems/maxItems); violations produce a structured error response
+containing `schema_violations` (not malformed JSON).
 
 ## `POST /v1/vram` (T4.5)
 
-`{"action": "grow"|"release", "model": "<id>", "wait_idle": true}` — atur
-pool expert cache model MoE dalam pagar 7.408 MiB: `release` men-shrink
-pool ke reserve sidecar (contoh 1920 MiB; aman saat generasi aktif bila
-target sudah sesuai), `grow` memulihkan pool ke pagar penuh (deferred
-otomatis sampai engine idle bila `wait_idle`). Respons berisi
-`expert_pool_bytes` baru. Model dense → 400; model tidak termuat → 404;
-action tak dikenal → 400.
+`{"action": "grow"|"release", "model": "<id>", "wait_idle": true}` —
+resize a MoE model's expert-cache pool inside the 7,408 MiB fence:
+`release` shrinks the pool to the sidecar reserve (e.g. 1920 MiB; safe
+during active generation when the target already matches), `grow`
+restores the pool to the full fence (automatically deferred until the
+engine is idle when `wait_idle`). The response contains the new
+`expert_pool_bytes`. Dense model → 400; not loaded → 404;
+unknown action → 400.
 
-## Mode A sidecar dense (co-resident dengan MoE)
+## Mode A dense sidecar (co-resident with an MoE)
 
-Server mendeteksi model dense arch `qwen2` di registry secara otomatis
-(`Qwen2.5-Coder-1.5B`, `DeepSeek-R1-7B`, dst). Model dense kecil dengan
-estimasi VRAM <= 2400 MiB (mis. `qwen25-1.5b`) diperlakukan sebagai
-**sidecar Mode A**: saat dimuat, server tidak meng-unload model MoE
-pendamping, melainkan menyisihkan headroom VRAM (`PASCAL_VRAM_RESERVE_MB`
-otomatis dari registry; contoh 1920 MiB untuk 1.5B Q8_0) dari pagar
-7.408 MiB — pool expert MoE otomatis dipangkas saat load sehingga total
-proses tetap <= 7.408 MiB (terukur puncak ~7.315 MiB pada uji Qwen4 +
-Qwen2.5-1.5B). Request streaming MoE tetap berjalan saat sidecar menjawab.
+The server auto-detects `qwen2`-arch dense models in the registry
+(`Qwen2.5-Coder-1.5B`, `DeepSeek-R1-7B`, etc.). Small dense models with
+estimated VRAM <= 2400 MiB (e.g. `qwen25-1.5b`) are treated as **Mode A
+sidecars**: when loaded, the server does not unload the companion MoE
+model; instead it reserves VRAM headroom (`PASCAL_VRAM_RESERVE_MB`
+auto-derived from the registry; e.g. 1920 MiB for 1.5B Q8_0) from the
+7,408 MiB fence — the MoE expert pool is auto-trimmed at load so the
+process total stays <= 7,408 MiB (measured peak ~7,315 MiB in the
+Qwen4 + Qwen2.5-1.5B test). MoE streaming requests keep running while
+the sidecar answers.
 
-Prefill dense memakai chunked/batched (`prefill`, ≤4 token/chunk matmul
-m_rows>1) sehingga prompt panjang lebih cepat; hasil bit-identik dengan
-token-demi-token untuk 1.5B. Batasan v1: dense engine 1 slot aktif
-(request serialize), belum mendukung `session_id` (400 bersih) maupun
-prefix cache, dan model dense besar (>2400 MiB, mis. 7B) tetap memakai
-jalur switch/unload biasa (Mode B dasar). Pool expert MoE dipulihkan otomatis (regrow) setelah sidecar dense
-di-unload (ditunda sampai MoE idle bila sedang streaming; entries cache
-di-reset) dan di-shrink kembali sebelum sidecar dimuat ulang (butuh MoE
-idle saat reload bila pool sudah regrow).
+Dense prefill uses chunked/batched execution (`prefill`, ≤4 tokens per
+chunk with `m_rows>1` matmul) so long prompts are faster; results are
+bit-identical to token-by-token for 1.5B. v1 limitations: dense engine
+1 active slot (requests serialize), no `session_id` support (clean 400)
+or prefix cache yet, and large dense models (>2400 MiB, e.g. 7B) keep
+the regular switch/unload path (basic Mode B). The MoE expert pool is
+automatically restored (regrow) after the dense sidecar is unloaded
+(deferred until the MoE is idle if streaming; cache entries are reset)
+and shrunk back before the sidecar reloads (needs an idle MoE at reload
+if the pool already regrew).
 
-## Catatan keamanan operasional
+## Operational safety notes
 
-- Unit sengaja **tidak** di-enable permanen sebelum cutover disetujui:
-  start otomatis saat boot akan merebut GPU dari `llama-swap` produksi.
-- Bind hanya `127.0.0.1:18100` (staging). Cutover ke belakang LiteLLM
-  adalah keputusan terpisah (T8.5) dan membutuhkan persetujuan eksplisit
-  pemilik sistem setelah seluruh gate lulus.
-- Berkas `.pskp` (park sesi) dan registry `models.json` berada di
-  `ops/`; jangan letakkan kunci asli di repo.
+- The unit is deliberately **not** permanently enabled before an approved
+  cutover: auto-start at boot would seize the GPU from the incumbent.
+- Bind only `127.0.0.1:18100` (staging). Cutover behind LiteLLM is a
+  separate decision (T8.5) requiring explicit owner approval after all
+  gates pass.
+- `.pskp` session files and the `models.json` registry live in `ops/`;
+  never put real keys in the repo.
