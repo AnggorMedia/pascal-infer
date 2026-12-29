@@ -1,4 +1,3 @@
-> **Historical design document (December 2025, Indonesian body).** Predates the production architecture in docs/10-12; retained for provenance. Current documentation: README.md and docs/10-12.
 
 # 01 — Architecture Blueprint: `pascal-infer`
 
