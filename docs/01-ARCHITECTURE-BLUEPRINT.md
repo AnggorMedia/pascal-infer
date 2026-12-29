@@ -2,86 +2,135 @@
 
 # 01 — Architecture Blueprint: `pascal-infer`
 
-## 1. Konteks, Intent, dan Mengapa Engine Baru Dibutuhkan
+## 1. Context, intent, and why a new engine is needed
 
-Pada stack produksi **CT 102 (`llm-core`)** dan **CT 103 (`corvus-gateway`)** saat ini:
+On the current production stack (**host CT `llm-core`** and
+**CT `corvus-gateway`**):
 ```text
 Client / Coding Agent / Open WebUI
-   └──► Corvus Gateway (CT 103) / LiteLLM (:4000, CT 102)
-           └──► llama-swap (:8080, CT 102)
-                   ├── llama-server (llama.cpp)   -> Dense 1.5B-9B (p2), MoE --cpu-moe (lambat di Qwen3.6/Inkling, gagal di Qwen4)
-                   ├── container strata-0.2.20    -> Qwen3.6 (21-37 t/s), Inkling (12-13 t/s) [7.4 GB VRAM, parallel 1]
-                   └── container atomic-engine    -> Qwen4-35B (40-45 t/s) [7.9 GB VRAM, parallel 1]
+   └──► Corvus Gateway / LiteLLM (:4000)
+           └──► llama-swap (:8080)
+                   ├── llama-server (llama.cpp)   -> Dense 1.5B-9B (p2), MoE --cpu-moe (slow on Qwen3.6/Inkling, fails on Qwen4)
+                   ├── strata container           -> Qwen3.6 (21-37 tok/s), Inkling (12-13 tok/s) [7.4 GB VRAM, parallel 1]
+                   └── atomic-engine container    -> Qwen4-35B (40-45 tok/s) [7.9 GB VRAM, parallel 1]
 ```
 
-Tiga hambatan struktural menghalangi Quadro P4000 8 GB menjadi layanan **AI Gateway multi-user & multi-session** yang sesungguhnya:
-1. **Monopoli VRAM oleh 1 Slot (`parallel 1`)**: `Strata` dan `Atomic Engine` mengalokasikan *expert cache* + workspace secara rakus (`7,4–8,0 GB` dari `8,192 GB`), sehingga tidak menyisakan ruang untuk multi-slot KV cache maupun model pendamping kecil. User kedua harus mengantre penuh sampai generasi user pertama selesai.
-2. **Penalti Ganti Model & Hilangnya Sesi Konteks (`45–95 detik`)**: Ketika coding agent meminta autocomplete cepat (`Qwen2.5-Coder-1.5B` / `7B`) di tengah sesi chat `Qwen4-35B` atau `Qwen3.6-35B`, `llama-swap` mematikan container MoE (`docker stop`), membuang seluruh KV cache yang sudah dihitung susah payah, lalu butuh `45–95 detik` saat harus kembali ke MoE.
-3. **Ketiadaan Hierarki Offload Sesi (VRAM → RAM → Zram/LZ4 → NVMe)**: Belum ada engine di CT 102 yang secara eksplisit memisahkan *memori bobot aktif per-token* (wajib di VRAM/Pinned RAM agar `>= 20 t/s`) dari *memori state sesi multi-user* (KV cache + recurrent DeltaNet state yang aman dikompresi ke LZ4/Zram dan disimpan ke NVMe antar-giliran).
+Three structural blockers keep an 8 GB Quadro P4000 from becoming a real
+**multi-user & multi-session AI gateway** service:
+1. **VRAM monopolized by 1 slot (`parallel 1`)**: `Strata` and
+   `Atomic Engine` greedily allocate *expert cache* + workspace
+   (`7.4–8.0 GB` of `8,192 GB`), leaving no room for multi-slot KV cache
+   or a small companion model. The second user must queue in full until
+   the first user's generation finishes.
+2. **Model-switch penalty & lost session context (`45–95 seconds`)**: when
+   a coding agent requests fast autocomplete (`Qwen2.5-Coder-1.5B` / `7B`)
+   in the middle of a `Qwen4-35B` chat session, `llama-swap` stops the MoE
+   container (`docker stop`), discards the entire painstakingly computed
+   KV cache, then needs `45–95 seconds` to return to the MoE.
+3. **No session offload hierarchy (VRAM → RAM → Zram/LZ4 → NVMe)**: no
+   engine on the host yet explicitly separates *per-token active weight
+   memory* (must live in VRAM/pinned RAM for `>= 20 tok/s`) from
+   *multi-user session state memory* (KV cache + recurrent DeltaNet state
+   that can safely be compressed to LZ4/Zram and stored to NVMe between turns).
 
-**`pascal-infer`** dibangun untuk menyatukan kecepatan kernel kelas `Atomic`/`Strata` di `sm_61` dengan **manajemen memori 4-tier dan multi-session scheduler** dalam satu daemon tunggal yang ringan.
-
----
-
-## 2. Goals, Non-Goals, dan Anti-Goals
-
-### 2.1 Goals (Target Wajib)
-1. **Kecepatan Produksi `>= 20 tok/s`**:
-   - MoE utama (`Qwen4-35B-A3B`, `Qwen3.6-35B-A3B`, `Qwen3-Coder-30B-A3B`, `LFM2.5-24B-A2B`): **`>= 20–42 tok/s`** decode efektif.
-   - Dense menengah (`4B–9B` Q4): **`>= 24–45 tok/s`** dengan `2–4` slot aktif.
-   - Dense kecil *Sidecar* (`1.5B–3B`): **`>= 50–65 tok/s`** paralel tanpa meng-*unload* MoE.
-2. **Multi-User & Multi-Session Nyata**:
-   - Menjalankan `2–4` slot decode aktif serentak (*Token-Quantum Continuous Batching*, quantum default `48 token`) + menahan **`16–32+` sesi terbuka** secara bersamaan melalui swap otomatis KV/state ke Tier 1 (Pinned RAM), Tier 2 (LZ4/Zram), dan Tier 3 (NVMe).
-3. **Pagar Keras VRAM (`<= 7.424 MiB` dari `8.192 MiB`)**:
-   - Tidak boleh menyentuh `8.000+ MiB` seperti Atomic saat ini; wajib menyisakan `>= 768 MiB` headroom driver/cuBLAS/scratch sehingga bebas `cudaErrorMemoryAllocation` di beban puncak.
-4. **Co-Resident Dense Sidecar (Mode A) & Warm-Hibernate Swap (Mode B)**:
-   - Model Dense kecil (`<= 3B`) dapat dipanggil sewaktu-waktu dengan meminjam slab dari *Elastic Expert Cache* MoE (`< 1 detik` warm attach).
-   - Model Dense menengah (`4B–9B`) dapat mengambil alih GPU via *Warm-Hibernate* tanpa menghancurkan sesi KV MoE, dengan pemulihan MoE `< 2 detik` dari Pinned RAM.
-5. **Drop-in OpenAI Gateway Backend**:
-   - Kompatibel penuh dengan `LiteLLM`, `Corvus Gateway`, `Open WebUI`, dan coding agent CLI (Claude Code / Pi / Roo / Continue): `/v1/chat/completions`, `/v1/completions` (termasuk FIM), SSE streaming, tool/function calling, `reasoning_effort`, dan `/metrics` Prometheus.
-
-### 2.2 Non-Goals (Sengaja Tidak Dilakukan)
-- **Tidak mendukung training / fine-tuning / LoRA training** (murni *inference* cepat).
-- **Tidak mengejar dukungan multi-vendor GPU** (AMD ROCm, Apple Metal, Intel SYCL, atau fitur khusus Hopper/Blackwell Tensor Core `sm_90`/`sm_120`). Fokus 100% pada **NVIDIA Pascal `sm_61` (CUDA 12.x)** agar kode ramping dan tanpa cabang abstraksi berat.
-- **Tidak memaksakan model Dense > 8 GB (mis. Dense 27B FP16 / Q4 16 GB) mencapai 20 t/s**: secara fisika PCIe 3.0 x16 (`12 GB/s`), membaca 10 GB bobot Dense dari RAM setiap token terkunci di `~1,2 t/s`. Untuk kelas parameter 24B–35B, target `>= 20 t/s` dicapai lewat arsitektur **MoE (`A2B`–`A4B`)**; sedangkan Dense `27B` hanya didukung dalam kuantisasi ekstrem `IQ2_XXS` / `Ternary Q2_0` (`<= 7,4 GB`, muat penuh di VRAM pada `~9–14 t/s`) sebagai model opsional.
-- **Tidak membangun WebUI chat baru** (UI sudah ditangani Open WebUI & Corvus).
-
-### 2.3 Anti-Goals (Kegagalan Desain Walau Kode Jalan)
-- **Page-Fault Swapping Buta pada Bobot Aktif**: Membiarkan bobot layer aktif yang dibaca tiap token terkena Linux OS swap ke NVMe (membuat TPS jatuh ke `< 0,5 t/s` dan merusak umur SSD). Tier Zram/Swap/NVMe **hanya** boleh dipakai untuk *paused KV sessions*, *shared prefix snapshots*, dan *cold mmap lookup tables*.
-- **Single-Request Lock**: Mengunci mutex global selama satu request melakukan prefill 8.000 token sehingga user lain membeku total selama 30 detik (wajib memakai *chunked prefill* `256–512` token yang diselingi step decode slot aktif).
-- **Ketergantungan Manual Tokenizer Eksternal**: Mengharuskan ekstraksi folder tokenizer manual per model yang rawan salah vocab seperti `atomic-engine` saat ini (tokenizer wajib dibaca langsung dari metadata GGUF di memori).
+**`pascal-infer`** was built to unite Atomic/Strata-class kernel speed on
+`sm_61` with **4-tier memory management and a multi-session scheduler**
+in one lightweight daemon.
 
 ---
 
-## 3. Batasan Fisik Hardware & Konsekuensi Arsitektur
+## 2. Goals, Non-Goals, and Anti-Goals
 
-| Sumber Daya | Spesifikasi Aktual CT 102 / Host PVE | Konsekuensi Desain Langsung pada `pascal-infer` |
+### 2.1 Goals (mandatory targets)
+1. **Production speed `>= 20 tok/s`**:
+   - Mainline MoE (`Qwen4-35B-A3B`, `Qwen3.6-35B-A3B`, `Qwen3-Coder-30B-A3B`, `LFM2.5-24B-A2B`): **`>= 20–42 tok/s`** effective decode.
+   - Mid dense (`4B–9B` Q4): **`>= 24–45 tok/s`** with `2–4` active slots.
+   - Small dense *sidecars* (`1.5B–3B`): **`>= 50–65 tok/s`** in parallel without *unloading* the MoE.
+2. **Real multi-user & multi-session**:
+   - Run `2–4` simultaneously active decode slots (*Token-Quantum
+     Continuous Batching*, default quantum `48 tokens`) + hold
+     **`16–32+` open sessions** concurrently via automatic KV/state swap
+     to Tier 1 (pinned RAM), Tier 2 (LZ4/Zram), and Tier 3 (NVMe).
+3. **Hard VRAM fence (`<= 7,424 MiB` of `8,192 MiB`)**:
+   - Must not touch `8,000+ MiB` like Atomic today; must leave
+     `>= 768 MiB` of driver/cuBLAS/scratch headroom so the peak load is
+     free of `cudaErrorMemoryAllocation`.
+4. **Co-resident dense sidecar (Mode A) & warm-hibernate swap (Mode B)**:
+   - Small dense models (`<= 3B`) callable at any time by borrowing slabs
+     from the MoE *Elastic Expert Cache* (`< 1 second` warm attach).
+   - Mid dense models (`4B–9B`) can take over the GPU via *Warm-Hibernate*
+     without destroying MoE KV sessions, with MoE restore `< 2 seconds`
+     from pinned RAM.
+5. **Drop-in OpenAI gateway backend**:
+   - Fully compatible with `LiteLLM`, `Corvus Gateway`, `Open WebUI`, and
+     coding-agent CLIs (Claude Code / Pi / Roo / Continue):
+     `/v1/chat/completions`, `/v1/completions` (including FIM), SSE
+     streaming, tool/function calling, `reasoning_effort`, and Prometheus
+     `/metrics`.
+
+### 2.2 Non-Goals (deliberately not done)
+- **No training / fine-tuning / LoRA training support** (fast *inference* only).
+- **No multi-vendor GPU pursuit** (AMD ROCm, Apple Metal, Intel SYCL, or
+  Hopper/Blackwell Tensor Core `sm_90`/`sm_120` features). 100% focus on
+  **NVIDIA Pascal `sm_61` (CUDA 12.x)** so the code stays lean and free of
+  heavy abstraction branches.
+- **Does not force >8 GB dense models (e.g. Dense 27B FP16 / Q4 16 GB) to
+  20 tok/s**: physically, PCIe 3.0 x16 (`12 GB/s`) reading 10 GB of dense
+  weights from RAM every token is capped at `~1.2 tok/s`. For the
+  24B–35B class, the `>= 20 tok/s` target is reached via **MoE
+  (`A2B`–`A4B`)** architectures; dense `27B` is only supported in extreme
+  quantization (`IQ2_XXS` / `Ternary Q2_0`, `<= 7.4 GB`, full VRAM at
+  `~9–14 tok/s`) as an optional model.
+- **No new chat WebUI** (the UI is already handled by Open WebUI & Corvus).
+
+### 2.3 Anti-Goals (design failures even if the code runs)
+- **Blind page-fault swapping on active weights**: letting per-token-read
+  layer weights hit Linux OS swap to NVMe (tok/s collapses to `< 0.5 tok/s`
+  and destroys SSD lifespan). Zram/Swap/NVMe tiers may **only** hold
+  *paused KV sessions*, *shared prefix snapshots*, and *cold mmap lookup tables*.
+- **Single-request lock**: locking a global mutex while one request prefills
+  8,000 tokens so other users freeze for 30 seconds (must use *chunked
+  prefill* `256–512` tokens interleaved with active-slot decode steps).
+- **External tokenizer dependency**: requiring manual per-model tokenizer
+  folder extraction prone to vocab mismatches like `atomic-engine` today
+  (the tokenizer must be read directly from GGUF metadata in memory).
+
+---
+
+## 3. Hardware physical limits & architecture consequences
+
+| Resource | Actual spec (reference host) | Direct design consequence for `pascal-infer` |
 |---|---|---|
-| **GPU Compute** | Quadro P4000 (`GP104`, `sm_61`), 14 SM (1792 core), Driver `580.178.04` | Tanpa Tensor Core, tanpa BF16, FP16 hanya 1:64 (`0,08 TFLOPS`). Decode wajib **`__dp4a` INT8 (`21,2 TOPS`)**; prefill wajib **Wide-Dequant + `cublasSgemm` FP32 (`5,3 TFLOPS`)**. |
-| **GPU VRAM & MMU** | `8.192 MiB` GDDR5 (`243 GB/s`), granule VMM **`2 MiB`** | VMM **TERSEDIA** (terverifikasi: `cuMemCreate`/`cuMemMap`/`cuMemSetAccess` sukses). Wajib **VMM Elastic Arena** (`2 MiB` chunks) + **aliasing handle** untuk shared prefix; *fallback* slab `cudaMalloc` bila probe gagal. |
-| **Bus PCIe** | PCIe 3.0 x16 (`~12,2 GB/s` praktis H2D/D2H) | Budget transfer expert miss RAM→GPU maksimum `<= 250 MB/token` agar penalti PCIe `< 20 ms/token` (atau dihitung paralel oleh CPU AVX2). |
-| **CPU Host** | Intel Core i5-8400T (6 core fisik @ 1.7–3.3 GHz, AVX2+FMA, **tanpa AVX-512**) | CT 102 idealnya dinaikkan ke `6` core (`pct set 102 -cores 6`): `4–5` pinned thread untuk AVX2 cold-expert tail, `1–2` thread untuk Tokio HTTP + LZ4 + NVMe I/O. Dilarang emit instruksi AVX-512. |
-| **RAM CT & Host** | `24.000 MiB` di CT 102 (`30 GiB` fisik di Host PVE), `memlock: unlimited` | Maksimum `15–16 GiB` untuk Pinned Host Pool (`cudaHostAlloc`), sisanya untuk OS/container lain + Linux page cache + buffer LZ4 (`~2–3 GiB`). |
-| **Zram & Swap** | Host PVE: `7,7 GiB zram0` (prio 100) + `8 GiB LVM swap` (prio -1); CT: `4 GiB` virtual swap | Karena CT unprivileged tidak bisa memanggil `zramctl`, engine memiliki **In-Engine LZ4 Compressed KV Tier (Tier 2)** di RAM, sementara Zram host menjadi jaring pengaman OS kedua. |
-| **NVMe Storage** | Crucial P1 1 TB (`CT1000P1SSD8`, QLC NVMe, `~1,5–2,0 GB/s` seq read) | Sangat cepat untuk sequential snapshot KV (`64–256 MB` selesai dalam `40–150 ms`) dan `mmap` read-only tabel n-gram `21,7 GB`, tetapi hindari penulisan kecil acak berlebih (gunakan append/block-aligned `256 KiB` writes agar QLC awet). |
+| **GPU Compute** | Quadro P4000 (`GP104`, `sm_61`), 14 SM (1792 cores), driver `580.178.04` | No Tensor Cores, no BF16, FP16 only 1:64 (`0.08 TFLOPS`). Decode must use **`__dp4a` INT8 (`21.2 TOPS`)**; prefill must use **Wide-Dequant + FP32 `cublasSgemm` (`5.3 TFLOPS`)**. |
+| **GPU VRAM & MMU** | `8,192 MiB` GDDR5 (`243 GB/s`), VMM granule **`2 MiB`** | VMM **AVAILABLE** (verified: `cuMemCreate`/`cuMemMap`/`cuMemSetAccess` succeed). **VMM Elastic Arena** (`2 MiB` chunks) + **handle aliasing** for shared prefixes are mandatory; `cudaMalloc` slab *fallback* if the probe fails. |
+| **PCIe Bus** | PCIe 3.0 x16 (`~12.2 GB/s` practical H2D/D2H) | Expert-miss RAM→GPU transfer budget ≤ `250 MB/token` so the PCIe penalty stays `< 20 ms/token` (or is computed in parallel by AVX2 CPU). |
+| **Host CPU** | Intel Core i5-8400T (6 physical cores @ 1.7–3.3 GHz, AVX2+FMA, **no AVX-512**) | The container should ideally be raised to `6` cores: `4–5` pinned threads for the AVX2 cold-expert tail, `1–2` threads for Tokio HTTP + LZ4 + NVMe I/O. AVX-512 instructions must never be emitted. |
+| **Container & Host RAM** | `24,000 MiB` in the container (`30 GiB` physical on the PVE host), `memlock: unlimited` | Maximum `15–16 GiB` for the pinned host pool (`cudaHostAlloc`), the rest for OS/other containers + Linux page cache + LZ4 buffers (`~2–3 GiB`). |
+| **Zram & Swap** | PVE host: `7.7 GiB zram0` (prio 100) + `8 GiB LVM swap` (prio -1); container: `4 GiB` virtual swap | Because the unprivileged container cannot call `zramctl`, the engine has an **in-engine LZ4 Compressed KV Tier (Tier 2)** in RAM, with host Zram as a second OS safety net. |
+| **NVMe Storage** | Crucial P1 1 TB (`CT1000P1SSD8`, QLC NVMe, `~1.5–2.0 GB/s` seq read) | Very fast for sequential KV snapshots (`64–256 MB` in `40–150 ms`) and read-only `mmap` of the `21.7 GB` n-gram table, but avoid excessive small random writes (use append/block-aligned `256 KiB` writes to preserve QLC lifespan). |
 
 ---
 
-## 4. Perbandingan Pendekatan & Alasan Memilih Pendekatan C
+## 4. Approach comparison & why Approach C was chosen
 
-| Kriteria | Pendekatan A: Clean-Room Rust + CUDA Murni dari Nol | Pendekatan B: Fork Monolitik C++ `atomic-engine` (`strata-poly`) | **Pendekatan C (DIPILIH): Hybrid Rust Memory/Control Plane + C/CUDA `sm_61` Kernel Library** |
+| Criterion | Approach A: Clean-room pure Rust + CUDA from scratch | Approach B: Monolithic C++ fork of `atomic-engine` (`strata-poly`) | **Approach C (CHOSEN): Hybrid Rust memory/control plane + C/CUDA `sm_61` kernel library** |
 |---|---|---|---|
-| Kontrol Slab VRAM & Co-Resident Sidecar | Sangat tinggi | Sulit (asumsi 1 model/proses tertanam dalam di >200K LOC C++) | **Sangat tinggi** (seluruh alokasi device pointer dimiliki `pascal-mem` di Rust) |
-| Kecepatan Dukungan Quant Eksotis (`IQ2_XXS`, `IQ3_XXS`, `GSQ-RCO`, `PLE`, `DeltaNet`) | Lambat & rawan bug presisi saat tulis ulang dari nol | Cepat (sudah ada) | **Cepat & akurat** (mengadaptasi langsung unit `.cu` & AVX2 `.cpp` MIT yang teruji di CT 102 ke balik C-ABI bersih) |
-| Keamanan Konkurensi Multi-User, SSE, LZ4, Async NVMe | Sangat baik (Tokio/Rust) | Rentan race condition / bergantung wrapper Python `server.py` | **Sangat baik** (100% Rust native tanpa wrapper Python) |
-| Kemudahan Maintenance | Mudah | Berat | **Modular** (batas tegas: C/CUDA murni *stateless compute kernels*; Rust mengurus *state, memory, scheduling, I/O*) |
+| VRAM slab control & co-resident sidecar | Very high | Hard (1-model-per-process assumption baked into >200K LOC of C++) | **Very high** (every device pointer allocation owned by `pascal-mem` in Rust) |
+| Speed of exotic-quant support (`IQ2_XXS`, `IQ3_XXS`, `GSQ-RCO`, `PLE`, `DeltaNet`) | Slow & precision-bug-prone when rewritten from scratch | Fast (already exists) | **Fast & accurate** (adapts proven MIT `.cu` units & AVX2 `.cpp` directly behind a clean C-ABI) |
+| Multi-user concurrency, SSE, LZ4, async NVMe safety | Excellent (Tokio/Rust) | Race-prone / depends on the Python `server.py` wrapper | **Excellent** (100% native Rust, no Python wrapper) |
+| Maintainability | Easy | Heavy | **Modular** (sharp boundary: C/CUDA = pure *stateless compute kernels*; Rust owns *state, memory, scheduling, I/O*) |
 
-**Prinsip Emas Pendekatan C:**  
-> **`libpascal_sm61` (C/CUDA + AVX2) bersifat *stateless terhadap alokasi memori besar*.** Library C/CUDA **tidak boleh** memanggil `cudaMalloc` besar sendiri di balik layar; semua buffer bobot, slab expert cache, tabel halaman KV, dan scratch workspace dialokasikan oleh **Rust (`pascal-mem`)** dan dikirim ke C-ABI sebagai *raw device/pinned pointers* + `cudaStream_t`.
+**The golden principle of Approach C:**
+> **`libpascal_sm61` (C/CUDA + AVX2) is *stateless with respect to large
+> memory allocations*.** The C/CUDA library **must not** call large
+> `cudaMalloc` behind the scenes; every weight buffer, expert-cache slab,
+> KV page table, and scratch workspace is allocated by **Rust
+> (`pascal-mem`)** and passed to the C-ABI as *raw device/pinned pointers*
+> + `cudaStream_t`.
 
 ---
 
-## 5. Diagram Arsitektur Sistem `pascal-infer`
+## 5. `pascal-infer` system architecture diagram
 
 ```text
 +---------------------------------------------------------------------------------------------------+
@@ -97,9 +146,9 @@ Tiga hambatan struktural menghalangi Quadro P4000 8 GB menjadi layanan **AI Gate
 |                                                 v                                                 |
 |  +---------------------------------------------------------------------------------------------+  |
 |  | 2. Token-Quantum Multi-Slot Scheduler (Rust: pascal-sched)                                  |  |
-|  |   - Prefix Radix Tree (deteksi kesamaan system prompt / konteks repo coding agent)          |  |
-|  |   - Chunked Prefill Queue (potongan 256-512 tok agar tidak memblokir slot decode aktif)     |  |
-|  |   - Active Decode Group (2-4 slot MoE / 2-6 slot Dense) + Quantum Preemption (48 tok/turn)  |  |
+|  |   - Prefix Radix Tree (detects shared system prompts / coding-agent repo context)           |  |
+|  |   - Chunked Prefill Queue (256-512 tok chunks so active decode slots never block)           |  |
+|  |   - Active Decode Group (2-4 MoE slots / 2-6 Dense slots) + Quantum Preemption (48 tok/turn) |  |
 |  |   - Residency Router: Normal MoE  <-->  Mode A (Dense <=3B Sidecar)  <-->  Mode B (4B-9B)   |  |
 |  +----------------------------------------------+----------------------------------------------+  |
 |                                                 |                                                 |
@@ -107,22 +156,22 @@ Tiga hambatan struktural menghalangi Quadro P4000 8 GB menjadi layanan **AI Gate
 |  +---------------------------------------------------------------------------------------------+  |
 |  | 3. 4-Tier Memory & VMM Arena (Rust: pascal-mem)                                              |  |
 |  |                                                                                             |  |
-|  |  [TIER 0: VRAM VMM Arena — satu VA window 7.120 MiB + 1.024 MiB Driver/Scratch Guard]        |  |
-|  |    * Core Weights Chunks  * Elastic Expert Cache (LFU-Aging, granule 2 MiB)                |  |
-|  |    * Paged KV Chunks (Q8_0/Q4_0, 32 tok/page, di-alias untuk shared prefix antar sesi)      |  |
+|  |  [TIER 0: VRAM VMM Arena — one 7,120 MiB VA window + 1,024 MiB Driver/Scratch Guard]        |  |
+|  |    * Core Weights Chunks  * Elastic Expert Cache (LFU-Aging, 2 MiB granule)                |  |
+|  |    * Paged KV Chunks (Q8_0/Q4_0, 32 tok/page, aliased for inter-session shared prefix)      |  |
 |  |           ^                              ^                               ^                  |  |
 |  |           | Async H2D/D2H DMA            | Swap < 15 ms                  | Warm Restore     |  |
 |  |           v                              v                               v                  |  |
 |  |  [TIER 1: Pinned Host RAM — ~15 GiB cudaHostAlloc]                                          |  |
-|  |    * Cold Routed Experts MoE   * Warm Paused Session KV/State   * Dense/MoE Core Mirror     |  |
+|  |    * Cold Routed MoE Experts   * Warm Paused Session KV/State   * Dense/MoE Core Mirror    |  |
 |  |                                          |                                                  |  |
-|  |                                          v Compress/Decompress (>3 GB/s, ~2.5x hemat)       |  |
-|  |  [TIER 2: Compressed RAM Pool — In-Engine LZ4 Block Store + Host PVE Zram Safety Net]       |  |
+|  |                                          v Compress/Decompress (>3 GB/s, ~2.5x saving)       |  |
+|  |  [TIER 2: Compressed RAM Pool — In-Engine LZ4 Block Store + Host Zram Safety Net]          |  |
 |  |    * Idle Multi-User KV Pages  * Shared Coding-Agent Prefix Checkpoints                     |  |
 |  |                                          |                                                  |  |
 |  |                                          v Async Block I/O (256 KiB aligned, BLAKE3 keyed)  |  |
-|  |  [TIER 3: NVMe Persistent Store — /opt/ai-stack/pascal-infer/nvme-cache + Read-Only mmap]   |  |
-|  |    * Persistent 16K-32K Session Snapshots   * mmap PLE N-Gram 21.7GB & Cold GGUF Shards     |  |
+|  |  [TIER 3: NVMe Persistent Store — nvme-cache/ + Read-Only mmap]                             |  |
+|  |    * Persistent 16K-32K Session Snapshots   * mmap PLE N-Gram 21.7GB & Cold GGUF Shards    |  |
 |  +----------------------------------------------+----------------------------------------------+  |
 |                                                 | C-ABI FFI (zero-copy device & pinned ptrs)      |
 |                                                 v                                                 |
@@ -132,31 +181,32 @@ Tiga hambatan struktural menghalangi Quadro P4000 8 GB menjadi layanan **AI Gate
 |  |                         Gated DeltaNet / ShortConv / Loop, Router Top-K, PLE Post-Ops       |  |
 |  |   - Stream 1 (H2D DMA): Async Expert Promotion & KV Page Swap-In                            |  |
 |  |   - Stream 2 (D2H DMA): Async KV Page Swap-Out                                              |  |
-|  |   - AVX2 Thread Pool (4-5 threads): Parallel Cold-Expert Tail Compute (tanpa upload PCIe)   |  |
+|  |   - AVX2 Thread Pool (4-5 threads): Parallel Cold-Expert Tail Compute (no PCIe upload)     |  |
 |  +---------------------------------------------------------------------------------------------+  |
 +---------------------------------------------------------------------------------------------------+
 ```
 
 ---
 
-## 6. Struktur Target Workspace Proyek (`/opt/ai-stack/pascal-infer`)
+## 6. Target project workspace structure (Phase 0+)
 
-Saat builder mulai mengimplementasikan kode pada Phase 0+, struktur repositori yang harus dibentuk di `/opt/ai-stack/pascal-infer/` adalah sebagai berikut:
+When the builder starts implementing Phase 0+, the repository structure
+to form is:
 
 ```text
-/opt/ai-stack/pascal-infer/
+pascal-infer/
 ├── README.md
 ├── AGENTS.md
 ├── Cargo.toml                         # Rust workspace root
-├── rust-toolchain.toml                # Pin stable Rust (>= 1.85 / 1.100 yang ada di CT 102)
+├── rust-toolchain.toml                # Pin stable Rust (>= 1.85 / 1.100 on the reference host)
 ├── config/
-│   ├── pascal-infer.toml              # Konfigurasi utama: VRAM slabs, tier limits, model registry
-│   └── models.d/                      # Profil spesifik model (qwen4.toml, qwen36.toml, coder30b.toml, sidecars.toml)
-├── docs/                              # Blueprint & spesifikasi teknis (01 s/d 05)
+│   ├── pascal-infer.toml              # Main config: VRAM slabs, tier limits, model registry
+│   └── models.d/                      # Per-model profiles (qwen4.toml, qwen36.toml, coder30b.toml, sidecars.toml)
+├── docs/                              # Blueprint & technical specs (01 to 05)
 ├── kernels/                           # C/CUDA 12 sm_61 + AVX2 Compute Library (libpascal_sm61)
-│   ├── CMakeLists.txt                 # Target static/shared lib, -arch=sm_61, -mavx2 -mfma
+│   ├── CMakeLists.txt                 # Static/shared lib target, -arch=sm_61, -mavx2 -mfma
 │   ├── include/
-│   │   └── pascal_sm61.h              # Satu-satunya kontrak C-ABI publik ke Rust
+│   │   └── pascal_sm61.h              # The single public C-ABI contract to Rust
 │   ├── cuda/
 │   │   ├── ctx_streams.cu             # cuBLAS handle, CUDA streams & event sync
 │   │   ├── quant_act.cu               # F32 -> Q8_1 activation quantizer
@@ -166,81 +216,149 @@ Saat builder mulai mengimplementasikan kode pada Phase 0+, struktur repositori y
 │   │   ├── deltanet_ssm.cu            # Gated DeltaNet (Qwen3.5/3.6/4) & ShortConv (LFM)
 │   │   ├── moe_dispatch.cu            # Top-K router, Mode-8 expert gather, shared expert
 │   │   ├── ple_norm_rope.cu           # RMSNorm, RoPE/MRoPE, SwiGLU/GeGLU, PLE n-gram add, GPU sampler
-│   │   └── inkling_loop.cu            # Kernel khusus loop/chain Inkling-2-Mini (Phase 4b)
+│   │   └── inkling_loop.cu            # Inkling-2-Mini loop/chain kernel (Phase 4b)
 │   ├── cpu/
 │   │   ├── avx2_experts.cpp           # AVX2+FMA cold-expert matvec (4-5 worker threads, zero AVX-512)
-│   │   └── ngram_gather.cpp           # Fast mmap PLE n-gram row gather ke pinned staging buffer
+│   │   └── ngram_gather.cpp           # Fast mmap PLE n-gram row gather into pinned staging buffer
 │   └── tests/
-│       └── kernel_parity_tests.cu     # CTest bitwise/epsilon parity vs referensi FP32
+│       └── kernel_parity_tests.cu     # CTest bitwise/epsilon parity vs FP32 reference
 ├── crates/
-│   ├── pascal-kernels-ffi/            # build.rs (CMake/nvcc + rpath fix) & safe Rust wrapper atas pascal_sm61.h
+│   ├── pascal-kernels-ffi/            # build.rs (CMake/nvcc + rpath fix) & safe Rust wrapper over pascal_sm61.h
 │   ├── pascal-gguf/                   # Multi-shard GGUF v3 mmap reader & tensor metadata validator
 │   ├── pascal-tok/                    # In-GGUF BPE/SentencePiece tokenizer, Jinja2 templates, tool/think parser
 │   ├── pascal-mem/                    # 128 MiB VRAM Slab Broker, Paged KV, LFU-Aging Expert Cache, LZ4 & NVMe tiers
-│   ├── pascal-models/                 # Eksekutor forward-pass graph (Qwen2/3, Qwen3-MoE, Qwen3.5/3.6, Qwen4, LFM, Inkling)
+│   ├── pascal-models/                 # Forward-pass graph executor (Qwen2/3, Qwen3-MoE, Qwen3.5/3.6, Qwen4, LFM, Inkling)
 │   ├── pascal-sched/                  # Radix prefix tree, chunked prefill, token-quantum batcher, Mode A/B switcher
-│   └── pascal-inferd/                 # Binary server utama (axum OpenAI API, SSE, Prometheus /metrics, CLI)
+│   └── pascal-inferd/                 # Main server binary (axum OpenAI API, SSE, Prometheus /metrics, CLI)
 ├── deploy/
-│   ├── Dockerfile.cuda12-sm61         # Container produksi di jaringan ai-net
-│   ├── docker-compose.yml             # Service pascal-infer (GPU, ulimit memlock, mount /root/models:ro & nvme-cache)
-│   └── pve-host-tuning.sh             # Skrip opsional khusus dijalankan di host PVE (cores, zram, sysctl)
+│   ├── Dockerfile.cuda12-sm61         # Production container on the ai-net network
+│   ├── docker-compose.yml             # pascal-infer service (GPU, ulimit memlock, ro models & nvme-cache mounts)
+│   └── pve-host-tuning.sh             # Optional script run only on the PVE host (cores, zram, sysctl)
 └── scripts/
-    ├── bench_matrix.py                # Uji single-user & multi-user (4-8 sesi) apel-ke-apel terhadap baseline
-    └── verify_gateway_compat.py       # Uji streaming, tool-calls, FIM, reasoning_effort, dan Mode A/B switch
+    ├── bench_matrix.py                # Single- & multi-user (4-8 sessions) apples-to-apples tests vs baseline
+    └── verify_gateway_compat.py       # Tests streaming, tool-calls, FIM, reasoning_effort, and Mode A/B switching
 ```
 
 ---
 
-## 7. Detail Dua Mode Koeksistensi Model Dense & MoE
+## 7. The two dense+MoE coexistence modes in detail
 
 ### 7.1 Mode A — Co-Resident "Sidecar" (`Dense <= 3B` + `MoE 20B–35B`)
-Digunakan ketika model utama MoE sedang aktif melayani user, lalu masuk request ke model kecil cepat (mis. `Qwen2.5-Coder-1.5B` untuk FIM autocomplete IDE atau `LFM3-1.7B` untuk klasifikasi/router/ringkasan cepat):
-1. `pascal-sched` mendeteksi model target bertanda `residency_class = "sidecar"` (kebutuhan `12–14 slab` = `1.536–1.792 MiB`, termasuk `256 MiB` KV sidecar).
-2. `pascal-mem` **tidak meng-unload Core MoE dan tidak mengusir Paged KV aktif MoE**. Ia memanggil `expert_cache.shrink_to(min_slabs)` untuk melepas `13 slab` expert MoE terdingin dalam `< 5 ms` (cukup mengubah bitmap kepemilikan slab & tabel hash expert di GPU).
-3. Bobot Dense Sidecar disalin dari *Tier 1 Pinned Mirror* (atau *Tier 3 NVMe mmap*) ke `13 slab` tersebut menggunakan `Stream 1 (H2D DMA)` (`~1,2 GB` selesai dalam `~110 ms` dari RAM atau `~650 ms` dari NVMe) **sambil MoE tetap menyelesaikan step decode yang sedang jalan**.
-4. Scheduler menyelipkan batch decode/prefill Sidecar (`55–65 t/s`) secara bergantian per-step dengan MoE (`~20–28 t/s` selama cache menyusut).
-5. Setelah tidak ada request ke Sidecar selama `sidecar_ttl_secs` (default `120 detik`), `13 slab` dikembalikan otomatis ke *Elastic Expert Cache* MoE.
+Used when the main MoE model is actively serving users and a request
+arrives for a fast small model (e.g. `Qwen2.5-Coder-1.5B` for IDE FIM
+autocomplete or `LFM3-1.7B` for fast classification/routing/summaries):
+1. `pascal-sched` detects the target model tagged
+   `residency_class = "sidecar"` (needs `12–14 slabs` = `1,536–1,792 MiB`,
+   including `256 MiB` sidecar KV).
+2. `pascal-mem` **does not unload the MoE core and does not evict active
+   MoE paged KV**. It calls `expert_cache.shrink_to(min_slabs)` to release
+   the `13` coldest MoE expert slabs in `< 5 ms` (just flipping the slab
+   ownership bitmap & GPU expert hash table).
+3. Sidecar dense weights are copied from the *Tier 1 Pinned Mirror* (or
+   *Tier 3 NVMe mmap*) into those `13 slabs` using `Stream 1 (H2D DMA)`
+   (`~1.2 GB` done in `~110 ms` from RAM or `~650 ms` from NVMe) **while
+   the MoE keeps finishing its in-flight decode step**.
+4. The scheduler interleaves sidecar decode/prefill batches
+   (`55–65 tok/s`) alternately per-step with the MoE (`~20–28 tok/s`
+   while its cache is shrunk).
+5. After no sidecar requests for `sidecar_ttl_secs` (default
+   `120 seconds`), the `13 slabs` are automatically returned to the MoE
+   *Elastic Expert Cache*.
 
 ### 7.2 Mode B — Warm-Hibernate Swap (`Dense 4B–9B` ⇄ `MoE 20B–35B`)
-Digunakan ketika request masuk ke model Dense menengah yang butuh `24–40 slab` (`3,0–5,0 GB` bobot, mis. `Qwen2.5-Coder-7B`, `DeepSeek-R1-7B`, `Qwen3-VL-4B`, `Ornith-9B`):
-1. Scheduler menunggu step token saat ini selesai (`< 45 ms`), lalu **memarkir seluruh halaman KV & state DeltaNet sesi MoE yang terbuka** dari VRAM ke Tier 1 (Pinned RAM) via `Stream 2 (D2H DMA)` (`2,0 GB` KV selesai dalam `~170 ms`), yang kemudian dikompresi di background ke Tier 2 (LZ4) dan di-*checkpoint* ke Tier 3 (NVMe).
-2. Seluruh slab MoE di VRAM ditandai bebas (tanpa menutup proses atau kehilangan `mmap`/mirror RAM MoE!).
-3. Model Dense `4B–9B` dimuat ke slab VRAM (`~0,4–2,2 detik` tergantung sudah hangat di page-cache/RAM) dan langsung berjalan dengan **2–6 slot paralel aktif (`25–45 t/s`)**.
-4. Saat giliran kembali ke MoE, core MoE (`~2,4 GB`) di-DMA kembali ke VRAM (`~220 ms` dari Pinned Mirror / `~1,3 dtk` dari page cache), halaman KV sesi user yang aktif ditarik balik dari Tier 1/2 (`~50–120 ms`), dan percakapan berlanjut **tanpa re-prefill prompt panjang**.
-   - *Guard Anti-Thrashing*: Untuk mencegah ping-pong bila dua user meminta MoE dan Dense 7B di detik yang sama persis, Mode B memiliki `min_dwell_ms = 2500` (2,5 detik minimum masa tinggal atau minimal 1 quantum `48 token` selesai sebelum swap balik).
+Used when a request arrives for a mid dense model needing
+`24–40 slabs` (`3.0–5.0 GB` of weights, e.g. `Qwen2.5-Coder-7B`,
+`DeepSeek-R1-7B`, `Qwen3-VL-4B`, `Ornith-9B`):
+1. The scheduler waits for the current token step to finish (`< 45 ms`),
+   then **parks every open MoE session's KV pages & DeltaNet state**
+   from VRAM to Tier 1 (pinned RAM) via `Stream 2 (D2H DMA)`
+   (`2.0 GB` of KV done in `~170 ms`), then compresses in the background
+   to Tier 2 (LZ4) and *checkpoints* to Tier 3 (NVMe).
+2. All MoE slabs in VRAM are marked free (without closing the process
+   or losing the MoE `mmap`/RAM mirror!).
+3. The `4B–9B` dense model loads into VRAM slabs (`~0.4–2.2 seconds`
+   depending on page-cache/RAM warmth) and immediately runs with
+   **2–6 parallel active slots (`25–45 tok/s`)**.
+4. When the turn returns to the MoE, the MoE core (`~2.4 GB`) is DMA'd
+   back to VRAM (`~220 ms` from the pinned mirror / `~1.3 s` from page
+   cache), active user-session KV pages are pulled back from Tier 1/2
+   (`~50–120 ms`), and the conversation continues **without re-prefilling
+   the long prompt**.
+   - *Anti-thrash guard:* to prevent ping-pong when two users request the
+     MoE and a 7B dense in the same second, Mode B has
+     `min_dwell_ms = 2500` (2.5 s minimum residency or at least 1 completed
+     `48-token` quantum before swapping back).
 
 ---
 
-## 8. Alur Hidup Request End-to-End (Chat & Coding Agent)
+## 8. End-to-end request lifecycle (Chat & Coding Agent)
 
-1. **Ingress & Tokenisasi**: Request `POST /v1/chat/completions` tiba di `pascal-inferd`. `pascal-tok` menerapkan template Jinja2 model (termasuk *tools* schema dan kontrol `reasoning_effort: none|low|medium|high`) menjadi deretan `token_ids`.
-2. **Lookup Prefix & Sesi (4-Tier Lookup)**:
-   - `pascal-sched` menghitung hash prefix blok per `32 token` (selaras ukuran halaman KV).
-   - Cek Radix Tree:
-     - Jika ada di **Tier 0 (VRAM)**: langsung reuse halaman KV (*zero copy*, `0 ms`).
-     - Jika ada di **Tier 1 (Pinned RAM)**: jadwalkan async H2D DMA ke slab KV bebas (`< 5 ms` untuk konteks 8K).
-     - Jika ada di **Tier 2 (LZ4 RAM)**: dekompresi paralel ke staging pinned buffer (`< 12 ms` untuk konteks 8K) lalu H2D DMA.
-     - Jika ada di **Tier 3 (NVMe Cache)**: baca sekuensial blok terkompresi dari SSD (`~35–80 ms` untuk konteks 16K coding agent — menghemat **5–15 detik** waktu re-prefill!).
-3. **Chunked Prefill**: Token ekor baru yang belum ada di cache diproses dalam potongan `256` atau `512` token menggunakan jalur `Wide-Dequant + cublasSgemm FP32`. Di antara dua potongan prefill, scheduler menjalankan 1–2 token decode bagi user lain yang sedang streaming sehingga aliran SSE user lain tidak tersendat.
-4. **Quantum Batched Decode**:
-   - Sesi masuk ke grup *Active Decode* (`max_active_decode = 2` default pada MoE 35B; `4` pada Dense 4B/7B).
-   - Pada setiap langkah decode:
-     - Untuk model `Qwen4` dengan PLE n-gram: CPU sudah menyiapkan baris n-gram token sebelumnya dari `mmap` NVMe ke buffer pinned kecil (`< 64 KiB`).
-     - Di setiap layer MoE: Router memilih Top-K expert untuk seluruh token dalam micro-batch. Expert yang **HIT** di VRAM dijalankan seketika oleh kernel `__dp4a` `sm_61`; expert yang **MISS** dibagi dua secara cerdas: (a) expert yang skor frekuensinya naik melewati ambang promosi langsung di-DMA async ke VRAM untuk dipakai & disimpan, sementara (b) *cold tail* sekali-lewat dihitung serentak oleh 4–5 thread CPU AVX2 di Pinned RAM dan hasilnya (`[hidden_dim]` FP32, hanya `~16 KiB`!) dikirim ke GPU untuk dijumlahkan.
-5. **Streaming & Parkir Sesi**: Setiap token langsung dikirim via SSE chunk. Begitu generasi selesai (`finish_reason: stop | tool_calls | length`) atau jatah quantum habis saat antrean padat, halaman KV sesi diturunkan secara bertahap dari Tier 0 → Tier 1 → Tier 2 → Tier 3 sesuai usia idle.
+1. **Ingress & tokenization**: a `POST /v1/chat/completions` request arrives
+   at `pascal-inferd`. `pascal-tok` applies the model's Jinja2 template
+   (including *tools* schema and `reasoning_effort: none|low|medium|high`
+   control) into a `token_ids` sequence.
+2. **Prefix & session lookup (4-tier lookup)**:
+   - `pascal-sched` hashes the prefix in blocks of `32 tokens` (aligned
+     with KV page size).
+   - Radix-tree check:
+     - Hit in **Tier 0 (VRAM)**: reuse KV pages directly (*zero copy*, `0 ms`).
+     - Hit in **Tier 1 (pinned RAM)**: schedule async H2D DMA into a free
+       KV slab (`< 5 ms` for an 8K context).
+     - Hit in **Tier 2 (LZ4 RAM)**: parallel-decompress into a pinned
+       staging buffer (`< 12 ms` for an 8K context) then H2D DMA.
+     - Hit in **Tier 3 (NVMe cache)**: sequentially read compressed blocks
+       from SSD (`~35–80 ms` for a 16K coding-agent context — saving
+       **5–15 seconds** of re-prefill!).
+3. **Chunked prefill**: new tail tokens not in cache are processed in
+   `256`- or `512`-token chunks via the `Wide-Dequant + FP32 cublasSgemm`
+   path. Between prefill chunks, the scheduler runs 1–2 decode tokens for
+   other streaming users so their SSE flow never stutters.
+4. **Quantum batched decode**:
+   - Sessions enter the *Active Decode* group (`max_active_decode = 2`
+     default on 35B MoE; `4` on Dense 4B/7B).
+   - On every decode step:
+     - For `Qwen4` models with a PLE n-gram: the CPU has already prepared
+       the previous token's n-gram row from NVMe `mmap` into a small pinned
+       buffer (`< 64 KiB`).
+     - In every MoE layer: the Router selects Top-K experts for all tokens
+       in the micro-batch. Experts that **HIT** in VRAM run immediately on
+       the `sm_61` `__dp4a` kernel; **MISS** experts split smartly:
+       (a) experts whose frequency score rises past the promotion threshold
+       are async-DMA'd to VRAM to be used & kept, while
+       (b) one-shot *cold tails* are computed concurrently by 4–5 AVX2 CPU
+       threads in pinned RAM and their result (`[hidden_dim]` FP32, only
+       `~16 KiB`!) is sent to the GPU to be summed.
+5. **Streaming & session parking**: every token is sent immediately via SSE
+   chunks. Once generation finishes
+   (`finish_reason: stop | tool_calls | length`) or the quantum is exhausted
+   under queue pressure, the session's KV pages demote gradually from
+   Tier 0 → Tier 1 → Tier 2 → Tier 3 by idle age.
 
 ---
 
-## 9. Keputusan yang Sudah Dikunci vs Kebebasan Builder
+## 9. Locked decisions vs builder freedom
 
-### Sudah Dikunci (Wajib Diikuti)
-- Lokasi proyek `/opt/ai-stack/pascal-infer` di CT 102; target arsitektur **Pendekatan C** (Rust + C/CUDA 12 `sm_61` FFI).
-- Alokasi VRAM berbasis **VMM Elastic Arena** (granule `2 MiB`, satu VA window, hard cap `<= 7.120 MiB` fisik) dengan **aliasing handle** untuk shared prefix KV, plus **fallback** slab `cudaMalloc` bila probe VMM gagal. Kernel selalu menerima `uint64_t` device VA sehingga kedua mode identik bagi kernel.
-- Hirarki 4-Tier eksplisit (VRAM → Pinned RAM → In-Engine LZ4 + Host Zram → NVMe Cache/mmap), **bukan** OS swap pada bobot aktif.
-- Dukungan Mode A (*Co-Resident Dense Sidecar `<= 3B`*) dan Mode B (*Warm-Hibernate `4B–9B`*).
-- Kompatibilitas OpenAI API untuk `LiteLLM` & `Corvus Gateway`, port staging `18100`.
+### Locked (must be followed)
+- Project location on the reference host; target architecture
+  **Approach C** (Rust + C/CUDA 12 `sm_61` FFI).
+- VRAM allocation based on the **VMM Elastic Arena** (`2 MiB` granule, one
+  VA window, hard cap `<= 7,120 MiB` physical) with **handle aliasing** for
+  shared KV prefixes, plus a `cudaMalloc` slab **fallback** when the VMM
+  probe fails. Kernels always receive `uint64_t` device VAs so both modes
+  are identical to kernels.
+- Explicit 4-Tier hierarchy (VRAM → pinned RAM → in-engine LZ4 + host Zram
+  → NVMe Cache/mmap), **not** OS swap on active weights.
+- Mode A (≤3B co-resident dense sidecar) and Mode B (4B–9B warm-hibernate)
+  support.
+- OpenAI API compatibility for `LiteLLM` & `Corvus Gateway`, staging port
+  `18100`.
 
-### Diserahkan ke Builder (Fleksibel Selama Lulus Target)
-- Pemilihan crate internal Rust pendukung (mis. `axum` vs `hyper`, `minijinja` untuk template chat, `lz4_flex` vs `lz4` C-binding, `blake3` vs `xxhash-rust` untuk kunci blok KV).
-- Ukuran mikro halaman KV (`16` vs `32` token per page) dan ukuran chunk fisik (`2` vs `4` MiB), selama fragmentasi `< 3%` dan swap per sesi `< 20 ms`.
-- Penalaan konstanta heuristik LFU-aging expert cache & ukuran chunk prefill (`256` vs `512`) berdasarkan hasil profil nyata di Phase 3–4.
+### Left to the builder (flexible while targets pass)
+- Internal supporting Rust crates (e.g. `axum` vs `hyper`, `minijinja` for
+  chat templates, `lz4_flex` vs C `lz4` binding, `blake3` vs `xxhash-rust`
+  for KV block keys).
+- KV micro-page size (`16` vs `32` tokens per page) and physical chunk size
+  (`2` vs `4` MiB), as long as fragmentation `< 3%` and per-session swap
+  `< 20 ms`.
+- LFU-aging expert-cache heuristic constants & prefill chunk size
+  (`256` vs `512`) tuned from real Phase 3–4 profiling.
