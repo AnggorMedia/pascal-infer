@@ -1,309 +1,317 @@
-# 10 — Desain Optimalisasi Multi-Session & Multi-User CT 102 `llm-core`
+# 10 — Multi-Session & Multi-User Optimization Design for the Production Host
 
-Status: **DISETUJUI pemilik sistem 2026-12-25** (D1–D4 ikut rekomendasi dokumen ini; lihat §11)
-Tanggal: 2026-12-25
-Keputusan pemilik yang mendasari: prioritas utama adalah **keduanya** —
-(1) banyak user bersamaan pada model yang sama, dan
-(2) banyak user dengan model berbeda bersamaan.
+Status: **APPROVED by the system owner 2025-12-25** (D1–D4 follow this
+document's recommendations; see §11)
+Date: 2025-12-25
+Founding owner decision: top priority is **both** —
+(1) many users concurrently on the same model, and
+(2) many users concurrently on different models.
 
 ## 1. Intent & why
 
-Layanan AI produksi CT 102 (LiteLLM → llama-swap → satu engine) saat ini
-melayani user secara serial per model: user kedua menunggu user pertama
-selesai, dan user dengan model berbeda memicu unload/load (swap) yang
-mahal. Tujuannya menaikkan konkurensi nyata tanpa mengganti kualitas
-respons produksi — pelajaran langsung dari rollback cutover T8.5
-(2026-12-25), di mana engine pengganti yang belum setara kualitasnya
-ditolak pemilik dan produksi dikembalikan ke incumbent.
+The production AI service (LiteLLM → llama-swap → one engine) currently
+serves users serially per model: the second user waits for the first to
+finish, and a user with a different model triggers an expensive
+unload/load (swap). The goal is to raise real concurrency without
+changing production answer quality — the direct lesson of the T8.5
+cutover rollback (2025-12-25), where a replacement engine whose quality
+was not yet equal was rejected by the owner and production was returned
+to the incumbent.
 
 ## 2. Goals, non-goals, anti-goals
 
 **Goals**
 
-- G1 — Konkurensi model-sama: ≥4 sesi aktif bersamaan pada model default
-  dan model kelas kecil/9B, dengan throughput agregat terukur lebih tinggi
-  daripada serial (bukan sekadar antrean yang dipindahkan).
-- G2 — Konkurensi model-beda: dua model terpilih dapat melayani bersamaan
-  tanpa swap-thrash dalam jendela uji ≥30 menit; pasangan yang secara fisik
-  tidak muat di VRAM dinyatakan eksplisit, bukan dijanjikan.
-- G3 — Fairness multi-user: satu user/tim yang berat tidak dapat
-  menghabiskan seluruh slot; batas per tim/user ditegakkan LiteLLM dan
-  terukur.
-- G4 — Setiap perubahan konfigurasi produksi memiliki backup + rollback
-  teruji sebelum diterapkan, sesuai pola `config.yaml.backup-*` dan
-  `ops/rollback-cutover.sh` yang sudah ada.
+- G1 — Same-model concurrency: ≥4 simultaneously active sessions on the
+  default model and on small/9B-class models, with measured aggregate
+  throughput higher than serial (not merely a moved queue).
+- G2 — Different-model concurrency: two selected models can serve
+  concurrently without swap-thrash over a ≥30-minute test window; pairs
+  that physically do not fit in VRAM are declared explicitly, not promised.
+- G3 — Multi-user fairness: one heavy user/team cannot consume every
+  slot; per-team/per-user limits are enforced by LiteLLM and measured.
+- G4 — Every production configuration change has a tested backup +
+  rollback before being applied, following the existing
+  `config.yaml.backup-*` and `ops/rollback-cutover.sh` patterns.
 
 **Non-goals**
 
-- Mengganti GPU/menambah VRAM (P4000 8 GB adalah constraint tetap).
-- Cutover big-bang ke `pascal-infer` (secara eksplisit dibatalkan T8.5).
-- Membuat dua MoE besar co-resident — tidak mungkin fisik di 8 GB
-  (masing-masing saja 6,5–7,4 GB).
+- Replacing the GPU / adding VRAM (the 8 GB P4000 is a fixed constraint).
+- Big-bang cutover to `pascal-infer` (explicitly cancelled at T8.5).
+- Co-residing two large MoE models — physically impossible in 8 GB
+  (each alone is 6.5–7.4 GB).
 
-**Anti-goals (kegagalan berarti)**
+**Anti-goals (what failure looks like)**
 
-- Konkurensi "naik" di atas kertas tetapi throughput agregat tidak naik
-  (hanya time-slicing) — harus terdeteksi gate fase, bukan diklaim lulus.
-- Regresi kualitas diam-diam: plain-content vs `reasoning_content`,
-  tool-call, JSON schema, atau streaming yang berubah tanpa paritas.
-- OOM/silent crash saat slot penuh, atau thrash swap yang membuat semua
-  user lebih lambat dari baseline serial.
+- Concurrency "up" on paper while aggregate throughput does not rise
+  (mere time-slicing) — must be caught by phase gates, not claimed as pass.
+- Silent quality regressions: plain-content vs `reasoning_content`,
+  tool-calls, JSON schema, or streaming changing without parity.
+- OOM/silent crashes at full slots, or swap thrash making every user
+  slower than the serial baseline.
 
-## 3. Constraints terverifikasi (CT 102, 2026-12-25)
+## 3. Verified constraints (reference host, 2025-12-25)
 
-- 1× Quadro P4000 8 GB (sm_61, driver 580), CT unprivileged 4 core,
-  RAM 24 GB, swap 4 GB. GPU hanya satu — semua konkurensi berbagi kartu ini.
-- Guardrail `AGENTS.md`: dilarang mengedit
-  `/opt/ai-stack/llama-swap/config.yaml` dan
-  `/opt/ai-stack/litellm/litellm_config.yaml` tanpa persetujuan + regresi;
-  model GGUF di `/root/models` read-only; container produksi lain
-  (Open WebUI, Prometheus, dll.) tidak boleh diganggu.
-- LiteLLM: model disimpan di DB (`LiteLLM_ProxyModelTable`), bukan YAML;
+- 1× Quadro P4000 8 GB (sm_61, driver 580), unprivileged container
+  4 cores, 24 GB RAM, 4 GB swap. There is only one GPU — all concurrency
+  shares this card.
+- `AGENTS.md` guardrail: do not edit the incumbent router/gateway configs
+  without approval + regression; GGUF models are read-only; other
+  production containers (chat UI, monitoring, etc.) must not be disturbed.
+- LiteLLM: models live in the DB (`LiteLLM_ProxyModelTable`), not YAML;
   `drop_params: true`, `cache: false`, `request_timeout: 900`.
-  Akun: 2 user, 3 tim (Family/Friends = all-proxy-models,
-  General Member = subset), 19 API key.
-- llama-swap: `globalTTL 900`, `unloadTimeout 30`,
-  `healthCheckTimeout 400`; tiga grup yang kini semuanya
+  Accounts: 2 users, 3 teams (Family/Friends = all-proxy-models,
+  General Member = subset), 19 API keys (at design time).
+- llama-swap (incumbent router): `globalTTL 900`, `unloadTimeout 30`,
+  `healthCheckTimeout 400`; three groups all currently
   `exclusive: true` (`active-moe`, `active-dense`, `dense-9b-27b`).
 
-## 4. Peta bottleneck saat ini
+## 4. Current bottleneck map
 
-| Backend | Konkurensi sekarang | Bukti/ukuran |
+| Backend | Concurrency now | Evidence/size |
 |---|---|---|
-| Strata Qwen3.6-35B-A3B (default) | `--parallel 1` (launch preset qwen36) | Engine mendukung `--parallel 1..8`; 37,3 t/s short-stream, VRAM 7411 MiB, ctx 32768 |
-| Atomic Qwen4-35B-A3B / Uncensored | 1 request/waktu; llama-swap mengantrekan | 25,8 t/s cold → 40–45 t/s warm; angka VRAM tidak tercatat di config — wajib dicatat di F0 |
-| llama.cpp dense kecil (≤4B) | `--parallel 2` + `--cont-batching`, ctx total 16384 | Terukur: 2 request paralel = **1,79×** (dok. `PARALLEL-2-2026-12-18.md`); VRAM idle 1,9–4,8 GB (Spark-X2.6 sekelas p2 idle 4753 MiB), puncak 2 req ~6,1 GB (Qwen3.5-4B) |
-| llama.cpp MoE (gemma-4, Qwen3-VL-30B) & MoE-lite (LFM2.5, gpt-oss) | `--parallel 1` (MoE) / p2 (lite) | `--cpu-moe` + expert cache 1000–2000 MiB; VRAM kecil tapi slot tunggal |
-| llama.cpp dense 7–9B (R1-7B, V4-Pro, Ornith) | `--parallel 1`, ctx 8192, ngl 99 (pengecualian: Qwen2.5-Coder-7B sudah `llama-dense-p2`, ctx 16384) | VRAM ~5,2 GB — ruang slot ke-2 harus dibuktikan |
-| llama.cpp Coder-30B | `--parallel 1`, ctx 16384, cpu-moe 3000 MiB | Coding agent butuh ctx panjang per sesi |
-| `pascal-inferd` (staging :18100, nonaktif) | Multi-slot (Qwen3.6 slots6 ctx4096; 1.5B slots10), paged KV, prefix cache, Mode A/B | Burst 8/8 HTTP 200 @ 12,1 t/s agregat; tapi single-stream ~1,59× di bawah incumbent, ctx kecil, paritas kualitas gagal (T8.5) |
+| Strata Qwen3.6-35B-A3B (default) | `--parallel 1` (qwen36 launch preset) | Engine supports `--parallel 1..8`; 37.3 tok/s short-stream, 7411 MiB VRAM, ctx 32768 |
+| Atomic Qwen4-35B-A3B / Uncensored | 1 request at a time; llama-swap queues | 25.8 tok/s cold → 40–45 tok/s warm; VRAM figures not recorded in config — must be recorded at F0 |
+| llama.cpp small dense (≤4B) | `--parallel 2` + `--cont-batching`, total ctx 16384 | Measured: 2 parallel requests = **1.79×**; idle VRAM 1.9–4.8 GB, peak 2-req ~6.1 GB (Qwen3.5-4B) |
+| llama.cpp MoE (gemma-4, Qwen3-VL-30B) & MoE-lite (LFM2.5, gpt-oss) | `--parallel 1` (MoE) / p2 (lite) | `--cpu-moe` + expert cache 1000–2000 MiB; small VRAM but single slot |
+| llama.cpp dense 7–9B (R1-7B, V4-Pro, Ornith) | `--parallel 1`, ctx 8192, ngl 99 (exception: Qwen2.5-Coder-7B already `llama-dense-p2`, ctx 16384) | VRAM ~5.2 GB — room for a 2nd slot must be proven |
+| llama.cpp Coder-30B | `--parallel 1`, ctx 16384, cpu-moe 3000 MiB | Coding agents need long per-session ctx |
+| `pascal-inferd` (staging, inactive) | Multi-slot (Qwen3.6 slots6 ctx4096; 1.5B slots10), paged KV, prefix cache, Mode A/B | Burst 8/8 HTTP 200 @ 12.1 tok/s aggregate; but single-stream ~1.59× below incumbent, small ctx, quality parity failed (T8.5) |
 
-Implikasi VRAM (dinding keras 8192 MiB):
+VRAM implications (hard wall 8192 MiB):
 
-- MoE besar sendirian menyisakan <800 MiB — tidak ada ruang untuk model
-  kedua dari engine incumbent mana pun.
-- Dense kecil (1,9 GB) + MoE besar memang **tidak muat** di stack
-  incumbent (didokumentasikan 2026-12-18); ko-residensi hanya pernah
-  terbukti lewat pascal Mode A (pool expert dikecilkan + reserve dense,
-  puncak teruji 7315 MiB).
-- Konteks per slot menyusut saat `--parallel` naik (ctx dibagi slot).
-  Prompt yang melebihi ctx per slot harus ditolak bersih (HTTP 400),
-  bukan terpotong diam-diam — perilaku ini bagian dari gate tiap fase.
+- A large MoE alone leaves <800 MiB — no room for a second model from
+  any incumbent engine.
+- Small dense (1.9 GB) + large MoE indeed **does not fit** in the
+  incumbent stack (documented 2025-12-18); co-residency was only ever
+  proven via pascal Mode A (shrunk expert pool + dense reserve,
+  tested peak 7315 MiB).
+- Per-slot context shrinks as `--parallel` rises (ctx split across
+  slots). Prompts exceeding per-slot ctx must be rejected cleanly
+  (HTTP 400), not silently truncated — this behavior is part of every
+  phase gate.
 
-## 5. Pendekatan yang dipertimbangkan
+## 5. Approaches considered
 
-- **A. Optimalkan incumbent saja.** Naikkan `--parallel` Strata &
-  llama.cpp per profil, tuning TTL/anti-thrash, fairness LiteLLM.
-  Risiko terendah, kualitas identik; plafon: tetap 1 model residen,
-  sehingga tujuan (2) hanya terlayani sebagai antrean yang lebih adil,
-  bukan bersamaan sejati.
-- **B. Hidupkan lagi pascal-infer sebagai backend utama.** Satu-satunya
-  jalan multi-model co-resident yang terbukti mekanismenya, tetapi
-  persis jalur yang di-rollback pada T8.5 karena paritas kualitas;
-  memerlukan program paritas dulu, bukan cutover.
-- **C. Hibrida bertahap (DIPILIH, sesuai konfirmasi "keduanya").**
-  Track incumbent (A) dikerjakan lebih dulu untuk tujuan (1) dengan
-  gate keras; tujuan (2) dicapai dua lapis — anti-thrash + fairness di
-  llama-swap/LiteLLM untuk semua pasangan model, dan ko-residensi sejati
-  hanya untuk pasangan tersertifikasi lewat jalur pascal setelah
-  paritas per model lulus. Tidak ada cutover sebelum paritas; tidak ada
-  janji ko-residensi yang melanggar dinding VRAM.
+- **A. Optimize the incumbent only.** Raise `--parallel` on Strata &
+  llama.cpp per profile, TTL/anti-thrash tuning, LiteLLM fairness.
+  Lowest risk, identical quality; ceiling: still 1 resident model, so
+  goal (2) is served only as a fairer queue, not true concurrency.
+- **B. Revive pascal-infer as the main backend.** The only proven
+  mechanism for multi-model co-residency, but exactly the path rolled
+  back at T8.5 for quality parity; needs a parity program first, not
+  a cutover.
+- **C. Staged hybrid (CHOSEN, per the "both" confirmation).**
+  Incumbent track (A) first for goal (1) with hard gates; goal (2) in
+  two layers — anti-thrash + fairness in llama-swap/LiteLLM for all
+  model pairs, and true co-residency only for certified pairs via the
+  pascal path after per-model parity passes. No cutover before parity;
+  no co-residency promises that violate the VRAM wall.
 
-## 6. Arsitektur target
+## 6. Target architecture
 
 ```
-User/tim (API key sendiri-sendiri)                [T3 fairness]
+User/team (own API key each)                     [T3 fairness]
         │
         ▼
-LiteLLM :4000 ── rpm/tpm per tim&user, budget, timeout per kelas model
+LiteLLM :4000 ── per-team&user rpm/tpm, budgets, per-model-class timeouts
         │
         ▼
-llama-swap :8080 ── TTL/min-dwell anti-thrash, antrean sadar-model
+llama-swap :8080 ── TTL/min-dwell anti-thrash, model-aware queue
         │                │
-        │                ├─ model-sama: N slot paralel per profil (T1)
-        │                └─ model-beda: 1 residen + antrean adil (T2a)
+        │                ├─ same model: N parallel slots per profile (T1)
+        │                └─ different model: 1 resident + fair queue (T2a)
         ▼
-Engine per model (strata / llama.cpp / atomic)     [T1]
+Per-model engine (strata / llama.cpp / atomic)     [T1]
         ▲
 pascal-inferd :18100 (staging) ── Mode A/B, paged-KV, prefix cache
-   └─ hanya model yang paritasnya lulus yang boleh naik (T2b/F5)
+   └─ only parity-passed models may ascend (T2b/F5)
 ```
 
-## 7. Track kerja
+## 7. Work tracks
 
-### T1 — Konkurensi model-sama (incumbent)
+### T1 — Same-model concurrency (incumbent)
 
-- Strata: spike semantik `--parallel` (apakah decode benar-benar konkuren
-  atau time-sliced?) lalu naik bertahap 1→2→4 pada preset qwen36.
-  Preset lain (inkling) mengikuti pola sama bila spike lulus.
-- llama.cpp: perluas pola `llama-base-p2` yang sudah terbukti —
-  dense 9B ke p2, Coder-30B ke p2 dengan ctx per slot 8192, dense kecil
-  p2→p4 (ctx per slot 4096), MoE-lite p4 — **masing-masing hanya bila**
-  uji konkurensi membuktikan VRAM puncak ≤7900 MiB.
-- `--cont-batching` dan KV `q8_0` sudah aktif di makro `llama-core`;
-  dipertahankan.
-- Atomic Qwen4 tetap serial sampai ada bukti engine mendukung konkurensi;
-  untuk model ini konkurensi = antrean llama-swap yang adil (T3), bukan
-  slot paralel.
+- Strata: spike `--parallel` semantics (truly concurrent decode or
+  time-sliced?) then step 1→2→4 on the qwen36 preset. Other presets
+  (inkling-class) follow the same pattern if the spike passes.
+- llama.cpp: extend the proven `llama-base-p2` pattern —
+  9B dense to p2, Coder-30B to p2 with 8192 ctx/slot, small dense
+  p2→p4 (4096 ctx/slot), MoE-lite p4 — **only if** concurrency tests
+  prove peak VRAM ≤7900 MiB.
+- `--cont-batching` and `q8_0` KV are already active in the `llama-core`
+  macro; keep them.
+- Atomic Qwen4 stays serial until engine concurrency is proven; for
+  this model concurrency = fair llama-swap queue (T3), not parallel slots.
 
-### T2 — Konkurensi model-beda
+### T2 — Different-model concurrency
 
-- **T2a (semua pasangan, incumbent):** kurangi biaya swap dengan
-  min-dwell/TTL berbasis log aktual + routing sadar-model (request model
-  yang sedang residen tidak boleh memicu swap oleh request model lain
-  secara bergantian/berdekatan). Targetnya antrean yang adil dan
-  terprediksi, bukan ilusi paralel.
-- **T2b (pasangan tersertifikasi, pascal Mode A):** sertifikasi pasangan
-  "1 MoE besar (pool dikecilkan) + 1 dense kecil ≤2 GB" di staging :
-  18100 dengan soak interleaved ≥30 menit. Pasangan di luar sertifikasi
-  (mis. dua MoE besar) tidak dijanjikan dan tetap lewat T2a.
+- **T2a (all pairs, incumbent):** cut swap cost with min-dwell/TTL from
+  actual logs + model-aware routing (a request for the resident model
+  must not trigger swaps by alternating other-model requests). Target:
+  a fair, predictable queue, not parallel illusion.
+- **T2b (certified pairs, pascal Mode A):** certify
+  "1 large MoE (shrunk pool) + 1 small dense ≤2 GB" pairs in staging
+  :18100 with ≥30 min interleaved soak. Pairs outside certification
+  (e.g. two large MoEs) are not promised and stay on T2a.
 
-### T3 — Fairness & identitas multi-user (LiteLLM)
+### T3 — Multi-user fairness & identity (LiteLLM)
 
-- Tetapkan rpm/tpm dan budget per tim & per user/key (model_info LiteLLM),
-  dengan nilai awal dari data traffic pasca-F0 — satu user berat mentok
-  di kuotanya, user lain tetap dapat slot.
-- Evaluasi `drop_params` terhadap `session_id`: bila backend penerima
-  menolak field tak dikenal, jangan dipaksa — gunakan identitas
-  user/key untuk fairness dan antrean; prefix-cache per sesi hanya
-  aktif di jalur pascal langsung. Keputusan dicatat dari spike, bukan asumsi.
-- Open WebUI sudah multi-user di lapisannya dan berbagi backend LiteLLM;
-  tidak diubah selain mewarisi fairness T3.
+- Set rpm/tpm and budgets per team & per user/key (LiteLLM model_info),
+  initial values from post-F0 traffic data — one heavy user hits their
+  quota, others still get slots.
+- Evaluate `drop_params` vs `session_id`: if the receiving backend
+  rejects unknown fields, don't force it — use user/key identity for
+  fairness and queueing; per-session prefix cache only on the direct
+  pascal path. Decision recorded from spikes, not assumptions.
+- The chat UI is already multi-user at its layer and shares the LiteLLM
+  backend; unchanged besides inheriting T3 fairness.
 
-## 8. Fase eksekusi & gate angka
+## 8. Execution phases & numeric gates
 
-Setiap fase: backup config/DB → ubah → uji → putuskan lulus/gagal →
-rollback script disiapkan *sebelum* perubahan produksi. Uji konkurensi
-standar: request serentak N user × prompt pendek terukur token, dari luar
-LiteLLM (:4000), dicatat HTTP code, tok/s agregat & per user, VRAM puncak
-(`nvidia-smi`), RSS, dan log swap (jumlah switch).
+Every phase: backup config/DB → change → test → decide pass/fail →
+rollback script prepared *before* the production change. Standard
+concurrency test: N simultaneous users × short measured-token prompts,
+from outside LiteLLM (:4000), recording HTTP codes, aggregate & per-user
+tok/s, peak VRAM (`nvidia-smi`), RSS, and swap log (switch count).
 
-| Fase | Perubahan | Gate lulus (semua wajib) |
+| Phase | Change | Pass gate (all required) |
 |---|---|---|
-| F0 Baseline | Tanpa perubahan; matriks konkurensi {kelas model} × {1,2,4 user} | Tabel baseline tercatat di `bench/RESULTS.md` (ini acuan semua speedup) |
-| F1 Strata parallel | `--parallel 2`, lalu 4 (preset qwen36) | 4 user serentak: 4/4 HTTP 200; tok/s agregat ≥1,5× serial F0; tok/s/user ≥50% single-stream; VRAM ≤7900 MiB; nol OOM/5xx selama soak 10 mnt. Gagal agregat ⇒ semantik time-slice ⇒ berhenti di p1 + andalkan T3 |
-| F2 Profil llama.cpp | p2/p4 per kelas (T1), satu profil per iterasi | Sama seperti F1 per profil; khusus: prompt > ctx/slot ditolak 400 bersih; VRAM puncak 2-user tidak melampaui 7900 MiB |
-| F3 Fairness LiteLLM | rpm/tpm/budget per tim&user; keputusan `session_id` dari spike | Uji 2 user: user-penuh mentok di kuota (429 dari LiteLLM, bukan 500/timeout backend), user lain tetap 200; tidak ada regresi model_list/team-access |
-| F4 Anti-thrash T2a | TTL/min-dwell/routing llama-swap berbasis log F0–F3 | Workload bergantian 2 model 15 mnt: switch ≤1 per 5 mnt; tidak ada request menggantung >timeout; switch count turun vs baseline |
-| F5a Sertifikasi Mode A | Pasangan MoE-besar+denso-kecil di staging :18100 | Soak interleaved 30 mnt: kedua model 200 sepanjang uji, nol OOM, VRAM ≤7900 MiB, RSS stabil |
-| F5-0 Karakterisasi defek pascal | Prompt kanonik sama (GGUF sama) incumbent vs pascal di staging :18100: distribusi `finish_reason`, token selesai, laju terpotong (finish=length di tengah kalimat), repetisi; uji tiap butir diagnosis §11 | Laporan defek terukur tercatat di `bench/RESULTS.md` sebelum perbaikan apa pun; butir yang tidak terbukti dicoret eksplisit |
-| F5b Paritas pascal per model | Checklist per model: konten, `reasoning_content`, tool-calls, JSON schema, streaming+`finish_reason`, sampel paritas tokenizer, tok/s single & konkuren | Semua item checklist lulus apples-to-apples vs incumbent **dan** disetujui pemilik per model sebelum model itu dialihkan; selainnya tetap di incumbent |
+| F0 Baseline | No change; concurrency matrix {model class} × {1,2,4 users} | Baseline table recorded in `bench/RESULTS.md` (the reference for all speedups) |
+| F1 Strata parallel | `--parallel 2`, then 4 (qwen36 preset) | 4 simultaneous users: 4/4 HTTP 200; aggregate tok/s ≥1.5× serial F0; tok/s/user ≥50% single-stream; VRAM ≤7900 MiB; zero OOM/5xx over 10-min soak. Aggregate fail ⇒ time-slice semantics ⇒ stop at p1 + rely on T3 |
+| F2 llama.cpp profiles | p2/p4 per class (T1), one profile per iteration | Same as F1 per profile; additionally: prompt > ctx/slot rejected cleanly with 400; 2-user peak VRAM ≤7900 MiB |
+| F3 LiteLLM fairness | rpm/tpm/budgets per team&user; `session_id` decision from spike | 2-user test: full user capped at quota (429 from LiteLLM, not backend 500/timeout), other user still 200; no model_list/team-access regression |
+| F4 Anti-thrash T2a | TTL/min-dwell/routing in llama-swap from F0–F3 logs | 15-min alternating 2-model workload: switches ≤1 per 5 min; no request hangs past timeout; switch count down vs baseline |
+| F5a Mode A certification | Large-MoE + small-dense pair in staging :18100 | 30-min interleaved soak: both models 200 throughout, zero OOM, VRAM ≤7900 MiB, stable RSS |
+| F5-0 pascal defect characterization | Same canonical prompts (same GGUF) incumbent vs pascal in staging :18100: `finish_reason` distribution, finished tokens, truncation rate (finish=length mid-sentence), repetition; test each §11 diagnosis item | Measured defect report recorded in `bench/RESULTS.md` before any fix; disproven items explicitly struck |
+| F5b pascal per-model parity | Per-model checklist: content, `reasoning_content`, tool-calls, JSON schema, streaming+`finish_reason`, tokenizer parity samples, tok/s single & concurrent | Every checklist item passes apples-to-apples vs incumbent **and** is owner-approved per model before that model is switched; everything else stays on incumbent |
 
-F5 bukan bagian janji jadwal: ia adalah syarat naiknya pascal, dan
-keputusan per model tetap di pemilik sistem (pelajaran T8.5).
+F5 is not a schedule promise: it is the precondition for pascal
+ascending, and per-model decisions stay with the system owner
+(lesson of T8.5).
 
-## 9. Risiko & unknowns yang wajib di-spike (bukan diasumsikan)
+## 9. Risks & unknowns that must be spiked (not assumed)
 
-1. Semantik Strata `--parallel`: konkuren sejati vs time-sliced —
-   menentukan apakah F1 hidup atau mati.
-2. VRAM nyata slot tambahan: KV per slot + (--cpu-moe) expert cache +
-   RAM host 24 GB (swap kini 2,8/4 GiB terpakai) — diukur, bukan dihitung.
-3. Kontensi 4 core: `--threads 4` + cpu-moe + prompt-processing banyak
-   sesi dapat membuat agregat datar; profil per kelas harus membuktikannya.
-4. `session_id` menembus LiteLLM (`drop_params`) — perilaku backend
-   strata/llama.cpp terhadap field ekstra harus dibuktikan di staging.
-5. Atomic Qwen4 serial: bila engine ternyata mendukung konkurensi,
-   jalur berubah; bila tidak, fairness antrean adalah satu-satunya alat.
+1. Strata `--parallel` semantics: true concurrency vs time-sliced —
+   decides whether F1 lives or dies.
+2. Real VRAM of extra slots: KV per slot + (`--cpu-moe`) expert cache +
+   24 GB host RAM (swap currently 2.8/4 GiB used) — measured, not computed.
+3. 4-core contention: `--threads 4` + cpu-moe + many-session prompt
+   processing can flatten aggregate; per-class profiling must prove it.
+4. `session_id` through LiteLLM (`drop_params`) — backend behavior
+   toward extra fields must be proven in staging.
+5. Atomic Qwen4 serial: if the engine turns out to support concurrency,
+   the path changes; if not, queue fairness is the only tool.
 
-## 10. Keputusan yang diserahkan ke builder (setelah spike)
+## 10. Decisions left to the builder (after spikes)
 
-- Nilai rpm/tpm/budget per tim (dari data F0, bukan tebakan sekarang).
-- Langkah `--parallel` Strata (2→4 vs langsung 4) dan profil mana yang
-  layak p4.
-- Metode passthrough sesi di LiteLLM, bila spike membuktikan aman.
-- Urutan sertifikasi pasangan Mode A (pasangan mana yang traffic-nya nyata).
+- rpm/tpm/budget values per team (from F0 data, not current guesses).
+- Strata `--parallel` steps (2→4 vs straight to 4) and which profiles
+  merit p4.
+- Session passthrough method in LiteLLM, if the spike proves it safe.
+- Mode A pair certification order (which pairs have real traffic).
 
-## 11. Hasil builder-check (2026-12-25) & keputusan terbuka
+## 11. Builder-check results (2025-12-25) & open decisions
 
-Diperiksa reviewer independen terhadap config live; dua koreksi faktual
-sudah diterapkan di §4 (Coder-7B sudah p2; rentang VRAM dense-kecil
-1,9–4,8 GB) dan satu angka tak terverifikasi dilabeli sebagai utang F0.
+Reviewed by an independent reviewer against live config; two factual
+corrections are already applied in §4 (Coder-7B already p2; small-dense
+VRAM range 1.9–4.8 GB) and one unverified figure is labeled F0 debt.
 
-**Terjawab oleh proyek sendiri (dicatat, bukan pertanyaan):** identitas
-per-manusia tidak sampai ke LiteLLM hari ini — Open WebUI memakai satu
-service key (`svc-openwebui-family` → tim Family) untuk semua user UI-nya,
-Corvus (CT 103, nginx gateway) tidak meneruskan identitas per-human yang
-terbukti; key personal hanya ada di jalur API langsung.
+**Answered by the project itself (recorded, not a question):** per-human
+identity does not reach LiteLLM today — the chat UI uses one service key
+(`svc-openwebui-family` → Family team) for all its UI users, and the
+gateway layer does not verifiably forward per-human identity; personal
+keys exist only on the direct API path.
 
-**Keputusan builder (call saya, boleh dikoreksi pemilik):**
+**Builder decisions (my call, owner may correct):**
 
-- C1 (Q4 fairness): fairness = **cap konkurensi** (`max_parallel_requests`
-  LiteLLM per key/user, berbasis Redis) **ditambah** rpm/tpm — bukan
-  rpm/tpm saja, karena satu generasi panjang menghabiskan slot selama
-  bermenit-menit dengan hitungan 1 rpm. Wajib spike verifikasi mekanisme
-  ini sebelum F3.
-- C2 (Q3 cakupan F3): F3 berlaku per-key/per-tim dulu (termasuk svc
-  Open WebUI sebagai satu identitas); fairness per-manusia via Open WebUI
-  adalah fase terpisah yang butuh izin mengubah konfigurasi Open WebUI.
-- C3 (Q2 topologi pascal): usulan — model terpromosi memakai `api_base`
-  langsung ke pascal (pola T8.5, rollback-nya terbukti), dengan syarat
-  keras anti-T8.5: promosi satu model hanya bila model segrup eksklusifnya
-  ikut terpromosi atau grupnya dinonaktifkan, dan load hanya dari GPU
-  kosong terverifikasi. Arbiter GPU tunggal ditegakkan prosedural + fence
-  VRAM pascal, bukan dua control-plane yang sama-sama load.
-- C4 (Q8 jendela & sign-off): setiap fase yang menyentuh produksi
-  (F1–F4) butuh sign-off pemilik per fase, dikerjakan off-peak; load test
-  4-user sengaja dibebankan ke produksi karena tidak ada replika staging
-  strata/atomic — konsekuensi ini disetujui eksplisit, bukan diam-diam.
+- C1 (Q4 fairness): fairness = **concurrency caps**
+  (`max_parallel_requests` in LiteLLM per key/user, Redis-backed) **plus**
+  rpm/tpm — not rpm/tpm alone, because one long generation holds a slot
+  for minutes while counting as 1 rpm. Requires a verification spike
+  before F3.
+- C2 (Q3 F3 scope): F3 applies per-key/per-team first (including the chat
+  UI svc key as one identity); per-human fairness via the chat UI is a
+  separate phase needing permission to change chat-UI config.
+- C3 (Q2 pascal topology): proposal — promoted models use `api_base`
+  directly to pascal (T8.5 pattern, rollback proven), with a hard
+  anti-T8.5 rule: promote one model only if its exclusive-group siblings
+  are promoted too or its group is disabled, and loading only from
+  verified-empty GPU. The single-GPU arbiter is enforced procedurally +
+  pascal's VRAM fence, not by two control planes loading simultaneously.
+- C4 (Q8 windows & sign-off): every production-touching phase (F1–F4)
+  needs per-phase owner sign-off, executed off-peak; the 4-user load
+  test is deliberately charged to production because no staging replica
+  of strata/atomic exists — this consequence is explicitly approved,
+  not silent.
 
-**Keputusan terbuka milik pemilik:**
+**Open owner decisions:**
 
-- D1 (Q1) — **KEPUTUSAN 2026-12-25: ikut rekomendasi** — target pertama Qwen2.5-Coder-1.5B lalu Qwen3.6-35B-A3B; toleransi checklist kualitas sampel + reasoning/tool/streaming, bukan token-exact. Cakupan program paritas pascal: perbaikan defek kualitas
-  masuk scope dengan budget apa, tolerance apa (token-exact vs kualitas
-  sampel), dan 1–2 model pertama yang jadi target? Ini menentukan
-  apakah F5 gate berhari-hari atau program kualitas terbuka — dan apakah
-  ko-residensi sejati G2 benar-benar bisa diserahkan atau staging-only.
-- D2 (Q5) — **KEPUTUSAN 2026-12-25: ikut rekomendasi** — antre sadar-model prioritas model residen, tunggu maks 180 dtk lalu 429 retryable. Kebijakan kontenensi: antre dengan prioritas (model residen
-  dulu? round-robin per user?) dengan tunggu maksimum berapa lama lalu
-  429 retryable, atau fast-fail langsung? Ini menentukan apakah T2a/T3
-  cukup tuning config atau butuh komponen fair-queue sadar-model baru
-  di depan llama-swap (lompatan scope terbesar di track incumbent).
-- D3 (Q6) — **KEPUTUSAN 2026-12-25: ikut rekomendasi** — profil long-ctx dipertahankan sebagai alias model terpisah; overflow di profil paralel = 400 bersih. Minimum ctx per sesi per kelas: Coder-30B kini 16K/sesi,
-  usulan p2 membuatnya 8192/slot, dense-kecil p4 menjadi 4096/slot.
-  Apakah prompt overflow yang ditolak HTTP 400 bersih dapat diterima,
-  atau wajib profil cadangan long-ctx (alias model terpisah di
-  llama-swap, mis. `…-Long` p1 16K) untuk coding agent?
-- D4 (Q7) — **KEPUTUSAN 2026-12-25: ikut rekomendasi** — per-user ≥50% single-stream saat 4 user, TTFT ≤2× baseline serial, Mode A ≥60% incumbent warm. Lantai latensi yang dapat diterima: tok/s minimum per user,
-  TTFT maksimum, dan toleransi penurunan kecepatan Mode A (pool expert
-  menyusut 4753→2833 MiB saat regrow-stage terukur) — canonical workload
-  mana yang jadi acuan (chat pendek vs coding panjang vs reasoning)?
+- D1 (Q1) — **DECISION 2025-12-25: follow the recommendation** —
+  first targets Qwen2.5-Coder-1.5B then Qwen3.6-35B-A3B; checklist
+  tolerance is sampled-quality + reasoning/tool/streaming, not
+  token-exact. Pascal parity program scope: quality-defect fixes enter
+  scope with what budget, what tolerance (token-exact vs sampled
+  quality), and which 1–2 models are first targets? This decides
+  whether F5 is a days-long gate or an open-ended quality program —
+  and whether true G2 co-residency is deliverable or staging-only.
+- D2 (Q5) — **DECISION 2025-12-25: follow the recommendation** — model-aware
+  queue prioritizing the resident model, wait max 180 s then retryable
+  429. Contention policy: queue with priority (resident model first?
+  per-user round-robin?) with what maximum wait then retryable 429, or
+  immediate fast-fail? This decides whether T2a/T3 suffice as config
+  tuning or need a new model-aware fair-queue component in front of
+  llama-swap (the largest scope jump in the incumbent track).
+- D3 (Q6) — **DECISION 2025-12-25: follow the recommendation** — long-ctx
+  profile kept as a separate model alias; overflow in parallel profiles
+  = clean 400. Minimum ctx per session per class: Coder-30B is now
+  16K/session, the p2 proposal makes it 8192/slot, small-dense p4
+  becomes 4096/slot. Is a clean HTTP 400 overflow rejection acceptable,
+  or is a long-ctx fallback profile mandatory (separate model alias in
+  llama-swap, e.g. `…-Long` p1 16K) for coding agents?
+- D4 (Q7) — **DECISION 2025-12-25: follow the recommendation** —
+  per-user ≥50% single-stream at 4 users, TTFT ≤2× serial baseline,
+  Mode A ≥60% of warm incumbent. Acceptable latency floors: minimum
+  per-user tok/s, maximum TTFT, and Mode A speed-drop tolerance
+  (expert pool shrinks 4753→2833 MiB at measured regrow stage) —
+  which canonical workload is the reference (short chat vs long
+  coding vs reasoning)?
 
-**Catatan pemilik (2026-12-25) — defek pascal teramati:** jawaban buruk
-bahkan terpotong, tidak seperti engine lain. Diagnosis berbasis kode
-(F5-0 wajib membuktikan/menolak tiap butir dengan prompt kanonik yang sama):
+**Owner note (2025-12-25) — observed pascal defects:** poor answers,
+even truncated, unlike other engines. Code-based diagnosis (F5-0 must
+prove/refute each item with identical canonical prompts):
 
-1. **Anggaran generasi terpotong secara struktural.** `clamp_max_tokens`
-   (`crates/pascal-inferd/src/main.rs:1591`) default **256** token bila
-   klien tidak mengirim `max_tokens`, lalu `min(ctx − prompt)`
-   (main.rs:2056/2123; registry produksi ctx 4096/2048 di `ops/models.json`
-   vs incumbent 8192–32768); loop generasi berhenti di `pos >= ctx`
-   (main.rs:1160). Riwayat chat panjang + reasoning menghabiskan anggaran
-   → `finish_reason=length` di tengah jawaban.
-2. **Tidak ada pemisahan reasoning.** Tidak ditemukan kode
-   think/reasoning di pascal-inferd: `reasoning_content` selalu absen,
-   tag `<think>` mentah masuk content — incumbent strata terisi benar.
-3. **Template prompt hardcoded.** `build_chat_prompt` (main.rs:1497)
-   merakit ChatML sendiri (`<|im_start|>role…`) dan mengabaikan
-   `tokenizer.chat_template` GGUF per model; format tool-call juga
-   karangan sendiri, bukan format native arch.
-4. **Tidak ada default sampling per model / repeat-penalty.** Bila klien
-   tak mengirim temp/top_p/top_k, server jatuh ke greedy argmax
-   (`sample_token` main.rs:605) — repetisi degeneratif; incumbent
-   meng-hardcode `--temp/--top-p/--reasoning-budget` per model di
-   llama-swap. EOS relatif aman (`default_eos` + `<|im_end|>` +
-   `<|endoftext|>`, main.rs:1335-1344) — bukan tersangka utama.
+1. **Structurally truncated generation budget.** `clamp_max_tokens`
+   defaulted to **256** tokens when the client sent no `max_tokens`,
+   then `min(ctx − prompt)` (registry ctx was 4096/2048 vs incumbent
+   8192–32768); the generation loop stopped at `pos >= ctx`. Long chat
+   history + reasoning consumed the budget → `finish_reason=length`
+   mid-answer.
+2. **No reasoning separation.** No think/reasoning code existed in
+   pascal-inferd: `reasoning_content` always absent, raw `<think>`
+   tags entered content — incumbent strata separated correctly.
+3. **Hardcoded prompt template.** `build_chat_prompt` assembled its own
+   ChatML (`<|im_start|>role…`) and ignored the GGUF
+   `tokenizer.chat_template` per model; tool-call format was also
+   home-grown, not the arch-native format.
+4. **No per-model sampling defaults / repeat penalty.** When the client
+   sent no temp/top_p/top_k, the server fell back to greedy argmax —
+   degenerative repetition; the incumbent hardcodes
+   `--temp/--top-p/--reasoning-budget` per model in llama-swap. EOS
+   was relatively safe (`default_eos` + `<|im_end|>` + `<|endoftext|>`)
+   — not a prime suspect.
 
-Arah perbaikan F5 (di luar gate, dibuktikan F5-0 lebih dulu): ctx logis
-per slot dinaikkan lewat paged-KV (pool halaman membatasi sesi penuh,
-bukan ctx), default `max_tokens` diselaraskan incumbent, template
-GGUF per model dipakai apa adanya, `<think>` dipecah ke
-`reasoning_content` (streaming & non-streaming), default sampling
-per model di registry meniru profil llama-swap.
+F5 fix direction (outside the gate, proven by F5-0 first): raise
+logical per-slot ctx via paged-KV (page pool bounds full sessions, not
+ctx), align default `max_tokens` with the incumbent, use the GGUF
+template per model as-is, split `<think>` into `reasoning_content`
+(streaming & non-streaming), per-model registry sampling defaults
+mirroring llama-swap profiles.
 
-## 12. Di luar cakupan desain ini
+## 12. Out of scope for this design
 
-- Penambahan perangkat keras / GPU kedua.
-- Menghidupkan 15 model katalog yang saat cutover T8.5 tidak terdukung
-  pascal — mereka tetap di incumbent sampai paritas per model tercapai.
-- Perubahan pada container non-AI (searxng, grafana, prometheus) selain
-  membaca metriknya.
+- Adding hardware / a second GPU.
+- Enabling the 15 catalogue models that pascal did not support at the
+  T8.5 cutover — they stay on the incumbent until per-model parity.
+- Changes to non-AI containers (search, dashboards, monitoring) beyond
+  reading their metrics.
